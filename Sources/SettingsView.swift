@@ -43,7 +43,10 @@ struct SettingsView: View {
                     }
                     .id("display_\(settings.languageRaw)")
 
-                    Picker(settings.tr("預設儲存格式", "Default Format"), selection: $cam.saveFormat) {
+                    Picker(settings.tr("預設儲存格式", "Default Format"), selection: Binding(
+                        get: { cam.saveFormat },
+                        set: { cam.setSaveFormat($0, lang: settings.language, showHint: true) }
+                    )) {
                         ForEach(PhotoSaveFormat.allCases) { fmt in
                             Text(fmt.rawValue).tag(fmt)
                         }
@@ -62,6 +65,17 @@ struct SettingsView: View {
                     }
                     .id("jpegq_\(settings.languageRaw)")
 
+                    Toggle(settings.tr("保留上次拍攝設定 (焦距/濾鏡/格式)", "Preserve Last Camera Settings"), isOn: Binding(
+                        get: { settings.preserveLastCameraSettings },
+                        set: { enabled in
+                            settings.preserveLastCameraSettings = enabled
+                            cam.activePreserveLastSettings = enabled
+                            if enabled {
+                                cam.persistCurrentCameraStateIfEnabled()
+                            }
+                        }
+                    ))
+
                     Toggle(settings.tr("畫面顯示即時位置", "Show Live Location"), isOn: $settings.showLiveLocation)
 
                     Toggle(settings.tr("相片與影片寫入 GPS 座標", "Embed GPS Location"), isOn: $settings.embedLocationEXIF)
@@ -73,8 +87,8 @@ struct SettingsView: View {
                     Text(settings.tr("基本相片設定", "Photo Settings"))
                 } footer: {
                     Text(settings.tr(
-                        "純 Bayer RAW 固定為 12MP 原生感光解析度（0.0 銳化）。若欲分享照片至社群並保護住家隱私，可關閉「寫入 GPS 座標」。",
-                        "Pure Bayer RAW captures 12MP native data (0.0 sharpening). Turn off 'Embed GPS Location' when sharing publicly for location privacy."
+                        "純 Bayer RAW 固定為 12MP 原生感光解析度（0.0 銳化 / 0.0 局部色調映射）。「保留上次拍攝設定」會將您上次使用的等效焦距、濾鏡、比例與格式 100% 儲存於手機本機沙盒，絕不外傳。",
+                        "Pure Bayer RAW captures 12MP native data (0.0 sharpening / 0.0 local tone mapping). 'Preserve Last Camera Settings' stores your focal length, LUT, ratio, and format 100% locally on device."
                     ))
                 }
 

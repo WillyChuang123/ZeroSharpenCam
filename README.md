@@ -14,17 +14,18 @@
 
 - **Pure Hardware Bayer RAW Zero-Sharpening Pipeline (`JPG` / `DNG` / `RAW+JPG`)**
   - Explicitly disables Apple ProRAW (`isAppleProRAWEnabled = false`) to capture native 12MP Bayer CFA (`RGGB` / `BGGR`) raw sensor data.
-  - Decodes via `CIRAWFilter` with physical-level overrides (`sharpnessAmount = 0.0`, `luminanceNoiseReductionAmount = 0.0`) in the **Display P3** wide color gamut, supporting pure `.DNG`, zero-sharpened `.JPG`, or combined `RAW+JPG` PhotoKit assets.
-- **Infinite Gradient 3D LUT Dial + Photo Color Match Styles**
-  - Built-in concise 3-letter film & optical stock codes (`NEG` Classic Neg, `GLD` Warm Gold, `AIR` Airy Cyan, `MNO` Silver Mono, plus `CHR` / `FDE` / `INS` / `PRC` / `TRF` / `NOR` / `TNL`) to keep the top telemetry bar crisp and fixed-width.
+  - Decodes via `CIRAWFilter` with physical-level overrides (`sharpnessAmount = 0.0`, `luminanceNoiseReductionAmount = 0.0`, `localToneMapAmount = 0.0`) in the **Display P3** wide color gamut.
+  - **Pure `DNG` Ungraded Lock & `RAW+JPG` Dual-Asset Output**: Selecting `DNG` automatically locks an ungraded RAW preview (and restores your active LUT when switching back to `JPG` / `R+J`); `RAW+JPG` outputs two separate items (pure ungraded `.DNG` + LUT-graded `.JPG`) in both the App Gallery and iOS Photos.
+- **Fujifilm & Ricoh GR Film Simulations + Infinite Gradient 3D LUT Dial**
+  - Built-in calibrated official **Fujifilm X-T6 / X100VI 3D LUTs** (`ETN` ETERNA Cinema, `EBB` ETERNA Bleach Bypass) alongside mobile-tuned **Fujifilm** (`FCC` Classic Chrome, `FCN` Classic Neg, `AST` Astia, `VEL` Velvia, `ACR` Acros) and **Ricoh GR** (`RGP` Positive Film, `RGN` Negative Film, `RGB` Hi-Contrast B&W) 3-letter presets.
   - **Infinite Wrap-Around Gradient Carousel**: Seamless circular loop with edge gradient fade-outs; swipe left/right to select a LUT, then **press-and-hold + drag vertically** to scrub `0%–100%` filter intensity.
   - **Custom Style Extraction (Up to 5 Styles, Delete or FIFO Overwrite)**: Tap `+` on the far left of the dial and pick any reference photo from your album to automatically extract its color cast and tonal curve in perceptual Oklab space into a 3D LUT — placed directly to the left of Original (`OFF`). Custom styles can be deleted or renamed anytime, and when all 5 slots are full, adding a new photo prompts to automatically overwrite the oldest style in upload order.
-- **Fixed-Canvas Frosted-Glass Viewfinder & Tactile Pro Controls**
-  - The base Metal viewfinder stays locked at full-screen geometry with zero resizing or layout jumps when menus open or close; includes one-tap Clean View (`👁`) for unobstructed framing and instant **English / 繁體中文** switching.
-  - Auto-discovers all physical rear lenses (single-tap focal length cycling) and supports press-and-hold vertical scrubbing for **Aperture (with variable-aperture hardware reservation), Shutter, ISO, White Balance, and Manual Focus** (single-tap to reset to `AUTO`).
-- **Real-Time 3D LUT Video Recording & Gallery Darkroom Workflow**
+- **35mm Equivalent Focal Length (`26 / 28 / 35 / 50mm`) + Pinch-to-Zoom & Tactile Pro Controls**
+  - Displays true **35mm equivalent focal lengths (`mm`)** across the viewfinder, supporting smooth two-finger pinch-to-zoom, horizontal focal-bar scrubbing, and one-tap classic street photography focal presets (**`13mm` / `24mm` / `26mm` / `28mm` / `35mm` / `50mm` / Telephoto**) without breaking Pure Bayer RAW hardware constraints.
+  - Supports optional **Preserve Last Camera Settings** (stored 100% locally on device), one-tap Clean View (`👁`), instant **English / 繁體中文** switching, and press-and-hold vertical scrubbing for **Aperture, Shutter, ISO, White Balance, and Manual Focus**.
+- **Real-Time 3D LUT Video Recording & Pinch-to-Zoom Gallery Darkroom**
   - Records `4K / 1080p` (`24 / 30 / 60 fps`, `HEVC` / `H.264`) video with live 3D LUT grading and synchronized audio.
-  - Tap the bottom-left **Gallery** button to browse captured shots, authorize & import photos from your iOS Photo Library, inspect verified Bayer RAW metadata, and enter the **built-in non-destructive Darkroom Editor** (Exposure, Highlights/Shadows, Warmth, Film Grain, Crop/Rotate, Hold-to-Compare Original).
+  - Tap any photo in the **Gallery** for instant full-screen **1x–6x pinch-to-zoom & double-tap inspection**, native iOS **Share Sheet** (AirDrop / Save to Files / Messages with zero extra permissions), optical RAW metadata inspection, and the **built-in Darkroom Editor** (saving edited outputs simultaneously into both the App Gallery and iOS Photos).
 - **iPhone Quick-Launch Shortcuts Support**
   - Supports `zerosharpencam://photo` and `zerosharpencam://video` URL schemes for instant launching via the iPhone **Action Button**, **iOS 18+ Lock Screen Camera Button replacement**, or **Back Tap**.
 
@@ -88,17 +89,18 @@ ZeroSharpenCam is engineered strictly around **Privacy by Design** and 100% loca
 
 - **純物理 Bayer RAW 零銳化管線 (`JPG` / `DNG` / `RAW+JPG`)**
   - 強制關閉 Apple ProRAW (`isAppleProRAWEnabled = false`)，直接擷取 12MP 感光元件 Bayer CFA (`RGGB` / `BGGR`) 原始感光數據。
-  - 透過 `CIRAWFilter` 物理級覆寫 `sharpnessAmount = 0.0` 與 `luminanceNoiseReductionAmount = 0.0`，以 **Display P3** 廣色域輸出，支援單存 `.DNG`、零銳化 `.JPG` 或雙格式合併資產。
-- **無限循環漸層 LUT 轉盤 ＋ 照片自動提取自訂風格**
-  - 內建精簡三字母底片與系統光學代號（`NEG` 經典負片、`GLD` 暖調金裝、`AIR` 清透日系、`MNO` 銀鹽黑白，以及 `CHR` / `FDE` / `INS` / `PRC` / `TRF` / `NOR` / `TNL`），讓頂部規格欄始終俐落對齊。
+  - 透過 `CIRAWFilter` 物理級覆寫 `sharpnessAmount = 0.0`、`luminanceNoiseReductionAmount = 0.0` 與 `localToneMapAmount = 0.0`（零局部色調映射），以 **Display P3** 廣色域直出。
+  - **純 `DNG` 原圖無濾鏡鎖定 & `RAW+JPG` 雙檔案獨立呈現**：切換至 `DNG` 自動鎖定無濾鏡原圖預覽（切回 `JPG` / `R+J` 自動恢復原本濾鏡）；`RAW+JPG` 會在 App 相片集與系統相簿同步產出兩張獨立照片（1 張純 `.DNG` 原圖 ＋ 1 張套用濾鏡之零銳化 `.JPG`）。
+- **內建富士（Fujifilm）與理光（Ricoh GR）街拍底片模擬 ＋ 無限循環 LUT 轉盤**
+  - 內建由官方 **Fujifilm X-T6 / X100VI 3D LUT** 經 F-Log/F-Gamut 校準轉換之 `ETN`（ETERNA 電影）與 `EBB`（ETERNA 跳漂），以及專為手機街拍調校的**富士系列**（`FCC` Classic Chrome、`FCN` Classic Neg、`AST` Astia、`VEL` Velvia、`ACR` Acros）與**理光 GR 系列**（`RGP` 正片、`RGN` 負片、`RGB` 高反差黑白）。
   - **無限循環漸層捲軸**：首尾無縫相接並帶左右漸層淡出視覺；左右滑動即時切換濾鏡，**選定後長按上下滑動**即可無段微調 `0%–100%` 濾鏡強度。
   - **自訂風格提取（上限 5 組，支援手動刪除與滿額自動依序覆蓋）**：點擊轉盤最左側 `+` 從相簿挑任一張參考照片，自動以 Oklab 感知色彩空間提取色偏與曲線生成 3D LUT，並自動排列於「原圖 (`OFF`)」左方；選取任一自訂風格可隨時點選「刪除」或改名，滿 5 組時繼續新增會提示並依上傳先後順序自動覆蓋最舊的一組。
-- **固定不跳動毛玻璃觀景窗 & 專業光學手勢**
-  - 底層 Metal 觀景窗鎖定全螢幕尺寸，開關任何選單皆零縮放跳動；支援一鍵隱藏介面 (`👁`) 淨空構圖，以及繁體中文／English 瞬間切換。
-  - 自動偵測全機型實體鏡頭（單點循環切換焦段），支援 **光圈（預留可變光圈架構）、快門、ISO、白平衡、手動對焦** 長按上下滑動微調、單點回 `AUTO`。
-- **即時 3D LUT 影片錄製 & 相片集暗房工作流**
+- **35mm 等效焦距顯示 (`26 / 28 / 35 / 50mm`) ＋ 雙指無段變焦 & 專業光學手勢**
+  - 全介面採用符合攝影直覺的 **35mm 等效焦距 (`mm`)**，支援觀景窗**雙指無段放大縮小**、焦距列左右滑動變焦，以及 **`13mm` / `24mm` / `26mm` / `28mm` / `35mm` / `50mm` / 望遠** 快速點擊切換，同時完整相容純 Bayer RAW 拍攝不閃退、零演算法銳化。
+  - 支援**「保留上次拍攝設定」**開關（100% 存放於本機沙盒）、一鍵隱藏介面 (`👁`) 淨空構圖、繁體中文／English 瞬間切換，以及 **光圈、快門、ISO、白平衡、手動對焦** 長按上下滑動微調、單點回 `AUTO`。
+- **即時 3D LUT 影片錄製 & 全螢幕放大相片集暗房工作流**
   - 支援 `4K / 1080p`（`24 / 30 / 60 fps`、`HEVC` / `H.264`）即時套用濾鏡錄影。
-  - 左下角開啟**相片集（Gallery）**：檢視已拍作品、授權後從系統相簿加入照片，點擊目標相片檢視 RAW 驗證規格並進入**內建非破壞性暗房編輯器**（曝光、高光陰影、色溫、底片顆粒、裁切旋轉、原圖對比）。
+  - 左下角開啟**相片集（Gallery）**：點擊任一照片直接進入**全螢幕 1x–6x 雙指／雙擊放大檢視**，內建免額外權限的 **iOS 原生分享面板**（AirDrop / 訊息 / 儲存到檔案）、光學 RAW 資訊檢視與**非破壞性暗房編輯器**（編輯儲存後同步寫入 App 相片集與手機相簿）。
 - **iPhone 秒開相機捷徑支援**
   - 內建 `zerosharpencam://photo` 與 `zerosharpencam://video` URL Scheme，完美搭配 iPhone **動作按鈕（Action Button）**、**iOS 18+ 鎖定畫面相機鍵替換** 與 **背面輕點（Back Tap）**。
 

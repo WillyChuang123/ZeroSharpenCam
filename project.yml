@@ -3,6 +3,9 @@ options:
   bundleIdPrefix: com.local
   deploymentTarget:
     iOS: "16.0"
+  fileTypes:
+    cube:
+      buildPhase: resources
 targets:
   ZeroSharpenCam:
     type: application
@@ -31,8 +34,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.local.ZeroSharpenCam
-        MARKETING_VERSION: "2.2"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "2.3"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.0"
         SWIFT_STRICT_CONCURRENCY: minimal
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

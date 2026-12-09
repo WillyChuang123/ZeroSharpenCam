@@ -146,6 +146,7 @@ struct CameraLensOption: Identifiable, Equatable, Sendable {
     let deviceType: AVCaptureDevice.DeviceType
     let position: AVCaptureDevice.Position
     let aperture: Float
+    let baseEquivalentMM: CGFloat
 }
 
 struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
@@ -157,10 +158,39 @@ struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
     let bayerBadge: String
     let lutName: String
     let resolutionText: String
+    let focalLengthText: String?
     let locationText: String?
     let timestamp: Date
     var isImportedFromAlbum: Bool = false
     var isTrueRaw: Bool = true
+
+    init(
+        previewImage: UIImage,
+        rawImageData: Data?,
+        isVideo: Bool,
+        formatLabel: String,
+        bayerBadge: String,
+        lutName: String,
+        resolutionText: String,
+        focalLengthText: String? = nil,
+        locationText: String?,
+        timestamp: Date,
+        isImportedFromAlbum: Bool = false,
+        isTrueRaw: Bool = true
+    ) {
+        self.previewImage = previewImage
+        self.rawImageData = rawImageData
+        self.isVideo = isVideo
+        self.formatLabel = formatLabel
+        self.bayerBadge = bayerBadge
+        self.lutName = lutName
+        self.resolutionText = resolutionText
+        self.focalLengthText = focalLengthText
+        self.locationText = locationText
+        self.timestamp = timestamp
+        self.isImportedFromAlbum = isImportedFromAlbum
+        self.isTrueRaw = isTrueRaw
+    }
 }
 
 private struct PendingCaptureContext: Sendable {
@@ -168,6 +198,8 @@ private struct PendingCaptureContext: Sendable {
     let lutIntensity: Float
     let saveFormat: PhotoSaveFormat
     let aspectRatio: PhotoAspectRatio
+    let cropZoomFactor: CGFloat
+    let focalLengthText: String
     let sensorBadge: String
     let jpegQuality: CGFloat
     let location: CLLocation?
@@ -201,32 +233,50 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - 拍攝設定
     @Published var saveFormat: PhotoSaveFormat = .jpeg
     @Published var aspectRatio: PhotoAspectRatio = .fourThree {
-        didSet { renderer.setTargetPortraitRatio(aspectRatio.portraitWidthToHeight) }
+        didSet {
+            renderer.setTargetPortraitRatio(aspectRatio.portraitWidthToHeight)
+            persistCurrentCameraStateIfEnabled()
+        }
     }
-    @Published var flashOption: FlashOption = .off
-    @Published var selfTimer: SelfTimerOption = .off
+    @Published var flashOption: FlashOption = .off {
+        didSet { persistCurrentCameraStateIfEnabled() }
+    }
+    @Published var selfTimer: SelfTimerOption = .off {
+        didSet { persistCurrentCameraStateIfEnabled() }
+    }
     @Published var countdownRemaining: Int = 0
 
-    // MARK: - 鏡頭自動偵測與點選循環切換
+    // MARK: - 鏡頭自動偵測、35mm 等效焦距無段縮放與經典街拍焦段切換
     @Published var rearLenses: [CameraLensOption] = []
     @Published var currentLens: CameraLensOption = CameraLensOption(
-        id: "back_1x",
-        label: "1x",
+        id: "back_24mm",
+        label: "24mm",
         deviceType: .builtInWideAngleCamera,
         position: .back,
-        aperture: 1.78
+        aperture: 1.78,
+        baseEquivalentMM: 24
     )
+    @Published var currentEquivalentMM: CGFloat = 24
     @Published var isUsingFrontCamera = false
     @Published var hasFrontCamera = false
 
-    // MARK: - LUT 濾鏡與強度
+    // MARK: - LUT 濾鏡與強度（純 DNG 模式下自動鎖定無濾鏡原圖，切回 JPG / R+J 自動恢復）
     @Published var availableLUTs: [LUTItem] = []
     @Published var selectedLUT: LUTItem? = nil {
-        didSet { syncPreviewLUT() }
+        didSet {
+            syncPreviewLUT()
+            persistCurrentCameraStateIfEnabled()
+        }
     }
     @Published var lutIntensity: Float = 1.0 {
-        didSet { syncPreviewLUT() }
+        didSet {
+            syncPreviewLUT()
+            persistCurrentCameraStateIfEnabled()
+        }
     }
+    private var stashedLUTBeforeDNG: LUTItem? = nil
+    private var isRestoringPersistedState = false
+    private var hasRestoredPersistedState = false
 
     // MARK: - 曝光補償與 AE/AF 鎖定
     @Published var evBias: Float = 0.0
@@ -266,6 +316,7 @@ final class CameraEngine: NSObject, ObservableObject {
     var activeVideoStabilization: Bool = false
     var activeRecordAudio: Bool = true
     var activeMirrorFrontPhoto: Bool = true
+    var activePreserveLastSettings: Bool = true
 
     // MARK: - 跨佇列硬體管線成員 (明確標註 nonisolated / nonisolated(unsafe) 以符合 Swift 6 嚴格並行檢查)
     nonisolated let renderer = MetalCameraRenderer()
@@ -295,6 +346,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private var simulatorBaseImage: CIImage?
 
     nonisolated(unsafe) private var activePreviewFilter: CIFilter?
+    nonisolated(unsafe) private var activeVideoCropZoom: CGFloat = 1.0
     nonisolated(unsafe) private var isRecordingOnVideoQueue = false
     nonisolated(unsafe) private var activeVideoWriter: LUTVideoWriter?
     nonisolated(unsafe) private var pendingVideoConfig: PendingVideoConfig?
@@ -350,6 +402,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
         if mode == .video {
             renderer.setTargetPortraitRatio(9.0 / 16.0)
+            syncDNGFilterLockState(lang: lang, showHint: false)
             if activeRecordAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 Task { @MainActor [weak self] in
                     _ = await AVCaptureDevice.requestAccess(for: .audio)
@@ -359,8 +412,114 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         } else {
             renderer.setTargetPortraitRatio(aspectRatio.portraitWidthToHeight)
+            syncDNGFilterLockState(lang: lang, showHint: false)
         }
         reconfigureSessionForActiveMode()
+        persistCurrentCameraStateIfEnabled()
+    }
+
+    // MARK: - 儲存格式切換與純 DNG 原圖無濾鏡鎖定
+    var isPureDNGNoFilterLocked: Bool {
+        captureMode == .photo && saveFormat == .dng
+    }
+
+    func setSaveFormat(_ newFormat: PhotoSaveFormat, lang: AppLanguage, showHint: Bool = true) {
+        guard newFormat != saveFormat else { return }
+        saveFormat = newFormat
+        syncDNGFilterLockState(lang: lang, showHint: showHint)
+        persistCurrentCameraStateIfEnabled()
+    }
+
+    func cycleSaveFormat(lang: AppLanguage) {
+        let all = PhotoSaveFormat.allCases
+        if let idx = all.firstIndex(of: saveFormat) {
+            let next = all[(idx + 1) % all.count]
+            setSaveFormat(next, lang: lang, showHint: true)
+        }
+    }
+
+    private func syncDNGFilterLockState(lang: AppLanguage, showHint: Bool) {
+        if isPureDNGNoFilterLocked {
+            if selectedLUT != nil {
+                stashedLUTBeforeDNG = selectedLUT
+                selectedLUT = nil
+            }
+            if showHint {
+                showToast(
+                    lang == .zhHant
+                        ? "純 DNG 模式：固定無濾鏡原圖（切回 JPG / R+J 自動恢復濾鏡）"
+                        : "Pure DNG: Ungraded RAW (LUT restores in JPG / R+J)"
+                )
+            }
+        } else {
+            if selectedLUT == nil, let stashed = stashedLUTBeforeDNG {
+                selectedLUT = availableLUTs.first(where: { $0.id == stashed.id }) ?? stashed
+                stashedLUTBeforeDNG = nil
+                if showHint, let restored = selectedLUT {
+                    showToast(
+                        lang == .zhHant
+                            ? "已恢復濾鏡 [\(restored.name)]"
+                            : "Restored LUT [\(restored.name)]"
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - 本機儲存／還原上次拍攝設定（100% 存放於本機 UserDefaults）
+    func persistCurrentCameraStateIfEnabled() {
+        guard activePreserveLastSettings, !isRestoringPersistedState else { return }
+        let ud = UserDefaults.standard
+        ud.set(saveFormat.rawValue, forKey: "zsc_last_saveFormat")
+        ud.set(aspectRatio.rawValue, forKey: "zsc_last_aspectRatio")
+        ud.set(Double(currentEquivalentMM), forKey: "zsc_last_focalMM")
+        ud.set(selectedLUT?.id ?? "", forKey: "zsc_last_lutID")
+        ud.set(stashedLUTBeforeDNG?.id ?? "", forKey: "zsc_last_stashedLutID")
+        ud.set(lutIntensity, forKey: "zsc_last_lutIntensity")
+        ud.set(flashOption.rawValue, forKey: "zsc_last_flash")
+        ud.set(selfTimer.rawValue, forKey: "zsc_last_selfTimer")
+    }
+
+    func restorePersistedCameraStateIfNeeded(enabled: Bool, lang: AppLanguage) {
+        activePreserveLastSettings = enabled
+        guard enabled, !hasRestoredPersistedState else { return }
+        hasRestoredPersistedState = true
+        let ud = UserDefaults.standard
+        guard ud.object(forKey: "zsc_last_saveFormat") != nil else { return }
+
+        isRestoringPersistedState = true
+        defer { isRestoringPersistedState = false }
+
+        if let ratioRaw = ud.string(forKey: "zsc_last_aspectRatio"),
+           let ratio = PhotoAspectRatio(rawValue: ratioRaw) {
+            aspectRatio = ratio
+        }
+        if let flashRaw = ud.string(forKey: "zsc_last_flash"),
+           let flash = FlashOption(rawValue: flashRaw) {
+            flashOption = flash
+        }
+        let timerVal = ud.integer(forKey: "zsc_last_selfTimer")
+        if let timer = SelfTimerOption(rawValue: timerVal) {
+            selfTimer = timer
+        }
+        if ud.object(forKey: "zsc_last_lutIntensity") != nil {
+            lutIntensity = max(0.05, min(1.0, ud.float(forKey: "zsc_last_lutIntensity")))
+        }
+        if let stashedID = ud.string(forKey: "zsc_last_stashedLutID"), !stashedID.isEmpty {
+            stashedLUTBeforeDNG = availableLUTs.first(where: { $0.id == stashedID })
+        }
+        if let lutID = ud.string(forKey: "zsc_last_lutID"), !lutID.isEmpty {
+            selectedLUT = availableLUTs.first(where: { $0.id == lutID })
+        }
+        if let fmtRaw = ud.string(forKey: "zsc_last_saveFormat"),
+           let fmt = PhotoSaveFormat(rawValue: fmtRaw) {
+            saveFormat = fmt
+            syncDNGFilterLockState(lang: lang, showHint: false)
+        }
+        let savedMM = ud.double(forKey: "zsc_last_focalMM")
+        if savedMM >= 12.0 {
+            setEquivalentFocalLength(CGFloat(savedMM), persist: false)
+        }
     }
 
     func reconfigureSessionForActiveMode() {
@@ -451,7 +610,7 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 自動偵測機型所有實體光學鏡頭
+    // MARK: - 自動偵測機型所有實體光學鏡頭（以 35mm 等效焦距 mm 表示）
     private func discoverHardwareLenses() {
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [
@@ -463,34 +622,46 @@ final class CameraEngine: NSObject, ObservableObject {
             position: .back
         )
 
-        let teleMultiplierLabel = Self.detectTelephotoOpticalLabel()
+        var wideBaseMM: CGFloat = 24
+        if let wideDev = discovery.devices.first(where: { $0.deviceType == .builtInWideAngleCamera }) {
+            let est = Self.estimateEquivalentFocalMM(fovDegrees: Double(wideDev.activeFormat.videoFieldOfView), fallback: 24)
+            wideBaseMM = est >= 25.2 ? 26 : 24
+        }
+
+        let teleMultiplier = Self.detectTelephotoOpticalMultiplier()
         var detected: [CameraLensOption] = []
 
         for device in discovery.devices {
             switch device.deviceType {
             case .builtInUltraWideCamera:
+                let estUW = Self.estimateEquivalentFocalMM(fovDegrees: Double(device.activeFormat.videoFieldOfView), fallback: 13)
+                let uwMM: CGFloat = (estUW >= 13.6 && estUW <= 15.5) ? 14 : 13
                 detected.append(CameraLensOption(
-                    id: "back_0.5x",
-                    label: "0.5x",
+                    id: "back_\(Int(uwMM))mm",
+                    label: "\(Int(uwMM))mm",
                     deviceType: .builtInUltraWideCamera,
                     position: .back,
-                    aperture: device.lensAperture
+                    aperture: device.lensAperture,
+                    baseEquivalentMM: uwMM
                 ))
             case .builtInWideAngleCamera:
                 detected.append(CameraLensOption(
-                    id: "back_1x",
-                    label: "1x",
+                    id: "back_\(Int(wideBaseMM))mm",
+                    label: "\(Int(wideBaseMM))mm",
                     deviceType: .builtInWideAngleCamera,
                     position: .back,
-                    aperture: device.lensAperture
+                    aperture: device.lensAperture,
+                    baseEquivalentMM: wideBaseMM
                 ))
             case .builtInTelephotoCamera:
+                let rawTeleMM = Self.snapTelephotoFocalMM(wideBaseMM * CGFloat(teleMultiplier))
                 detected.append(CameraLensOption(
-                    id: "back_tele",
-                    label: teleMultiplierLabel,
+                    id: "back_\(Int(rawTeleMM))mm",
+                    label: "\(Int(rawTeleMM))mm",
                     deviceType: .builtInTelephotoCamera,
                     position: .back,
-                    aperture: device.lensAperture
+                    aperture: device.lensAperture,
+                    baseEquivalentMM: rawTeleMM
                 ))
             default:
                 break
@@ -508,12 +679,15 @@ final class CameraEngine: NSObject, ObservableObject {
 
         if let frontDev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) {
             hasFrontCamera = true
+            let estFront = Self.estimateEquivalentFocalMM(fovDegrees: Double(frontDev.activeFormat.videoFieldOfView), fallback: 24)
+            let frontMM = max(20, min(28, estFront.rounded()))
             frontLensOption = CameraLensOption(
-                id: "front_1x",
-                label: "Front",
+                id: "front_\(Int(frontMM))mm",
+                label: "\(Int(frontMM))mm",
                 deviceType: .builtInWideAngleCamera,
                 position: .front,
-                aperture: frontDev.lensAperture
+                aperture: frontDev.lensAperture,
+                baseEquivalentMM: frontMM
             )
         }
 
@@ -524,30 +698,40 @@ final class CameraEngine: NSObject, ObservableObject {
             let defaultWide = detected.first(where: { $0.deviceType == .builtInWideAngleCamera }) ?? detected[0]
             currentLens = defaultWide
             lastRearLens = defaultWide
+            currentEquivalentMM = defaultWide.baseEquivalentMM
             currentAperture = defaultWide.aperture
         }
     }
 
-    private static func detectTelephotoOpticalLabel() -> String {
+    private static func estimateEquivalentFocalMM(fovDegrees: Double, fallback: CGFloat) -> CGFloat {
+        guard fovDegrees > 8.0 && fovDegrees < 150.0 else { return fallback }
+        // 35mm 全片幅 4:3 等效水平寬度約 34.61mm (對角線 43.27mm × 0.8)
+        let rad = fovDegrees * .pi / 180.0
+        let focal = (34.613 / 2.0) / tan(rad / 2.0)
+        return CGFloat(focal)
+    }
+
+    private static func snapTelephotoFocalMM(_ rawMM: CGFloat) -> CGFloat {
+        let standardAppleTeles: [CGFloat] = [48, 50, 52, 65, 72, 77, 100, 120]
+        if let closest = standardAppleTeles.min(by: { abs($0 - rawMM) < abs($1 - rawMM) }),
+           abs(closest - rawMM) <= 4.0 {
+            return closest
+        }
+        return rawMM.rounded()
+    }
+
+    private static func detectTelephotoOpticalMultiplier() -> Double {
         if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
             if let last = triple.virtualDeviceSwitchOverVideoZoomFactors.last {
-                return formatZoomFactor(last.doubleValue * 0.5)
+                return last.doubleValue * 0.5
             }
         }
         if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
             if let last = dual.virtualDeviceSwitchOverVideoZoomFactors.last {
-                return formatZoomFactor(last.doubleValue)
+                return last.doubleValue
             }
         }
-        return "3x"
-    }
-
-    private static func formatZoomFactor(_ value: Double) -> String {
-        let rounded = (value * 10).rounded() / 10
-        if abs(rounded - rounded.rounded()) < 0.08 {
-            return "\(Int(rounded.rounded()))x"
-        }
-        return String(format: "%.1fx", rounded)
+        return 3.0
     }
 
     // MARK: - 權限與 Session
@@ -738,24 +922,100 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 單鍵循環焦段與前後切換
-    func cycleNextRearLens() {
-        guard !isRecordingVideo else { return }
+    // MARK: - 35mm 等效焦距計算、雙指無段縮放與街拍焦段 (26 / 28 / 35 / 50mm) 快速切換
+    var formattedFocalMM: String {
+        "\(Int(currentEquivalentMM.rounded()))mm"
+    }
+
+    var minEquivalentMM: CGFloat {
         if isUsingFrontCamera {
-            toggleFrontBackCamera()
-            return
+            return currentLens.baseEquivalentMM
         }
-        guard rearLenses.count > 1 else { return }
-        if let idx = rearLenses.firstIndex(of: currentLens) {
-            let next = rearLenses[(idx + 1) % rearLenses.count]
-            switchLens(to: next)
-        } else if let first = rearLenses.first {
-            switchLens(to: first)
+        return rearLenses.map(\.baseEquivalentMM).min() ?? 24
+    }
+
+    var maxEquivalentMM: CGFloat {
+        if isUsingFrontCamera {
+            return min(50, currentLens.baseEquivalentMM * 2.1)
+        }
+        let maxOptical = rearLenses.map(\.baseEquivalentMM).max() ?? 26
+        return max(120, min(240, maxOptical * 2.5))
+    }
+
+    var currentCropZoomFactor: CGFloat {
+        max(1.0, currentEquivalentMM / max(10.0, currentLens.baseEquivalentMM))
+    }
+
+    /// 提供畫面快速切換按鈕清單：涵蓋超廣角、原生廣角、攝影師經典 26mm / 28mm / 35mm / 50mm 以及實體望遠鏡頭
+    var quickFocalPresetsMM: [Int] {
+        if isUsingFrontCamera {
+            let base = Int(currentLens.baseEquivalentMM.rounded())
+            return Array(Set([base, 28, 35])).sorted()
+        }
+
+        var set = Set<Int>([26, 28, 35, 50])
+        for lens in rearLenses {
+            set.insert(Int(lens.baseEquivalentMM.rounded()))
+        }
+        return set.sorted()
+    }
+
+    func setEquivalentFocalLength(_ targetMM: CGFloat, persist: Bool = true) {
+        let clampedMM = max(minEquivalentMM, min(maxEquivalentMM, targetMM))
+        currentEquivalentMM = clampedMM
+
+        let activeLens: CameraLensOption
+        if isUsingFrontCamera {
+            activeLens = currentLens
+        } else {
+            let candidate = rearLenses.last(where: { $0.baseEquivalentMM <= clampedMM + 0.25 })
+                ?? rearLenses.first
+                ?? currentLens
+            if candidate != currentLens && !isRecordingVideo {
+                switchLens(to: candidate, preserveTargetMM: clampedMM)
+            }
+            activeLens = isRecordingVideo ? currentLens : candidate
+        }
+
+        let cropZoom = max(1.0, clampedMM / max(10.0, activeLens.baseEquivalentMM))
+        renderer.setZoomFactor(cropZoom)
+        videoQueue.async { [weak self] in
+            self?.activeVideoCropZoom = cropZoom
+        }
+
+        if isSimulatorMode {
+            renderSimulatorFrame()
+        }
+        if persist {
+            persistCurrentCameraStateIfEnabled()
         }
     }
 
-    func switchLens(to lens: CameraLensOption) {
-        guard lens != currentLens, !isRecordingVideo else { return }
+    func cycleNextFocalPreset() {
+        let presets = quickFocalPresetsMM
+        guard !presets.isEmpty else { return }
+        let curr = Int(currentEquivalentMM.rounded())
+        if let next = presets.first(where: { $0 > curr + 1 }) {
+            setEquivalentFocalLength(CGFloat(next))
+        } else if let first = presets.first {
+            setEquivalentFocalLength(CGFloat(first))
+        }
+    }
+
+    func switchLens(to lens: CameraLensOption, preserveTargetMM: CGFloat? = nil) {
+        guard !isRecordingVideo else { return }
+        let targetMM = preserveTargetMM ?? lens.baseEquivalentMM
+        let cropZoom = max(1.0, targetMM / max(10.0, lens.baseEquivalentMM))
+        currentEquivalentMM = targetMM
+        renderer.setZoomFactor(cropZoom)
+        videoQueue.async { [weak self] in
+            self?.activeVideoCropZoom = cropZoom
+        }
+
+        guard lens != currentLens else {
+            if isSimulatorMode { renderSimulatorFrame() }
+            return
+        }
         currentLens = lens
         isUsingFrontCamera = (lens.position == .front)
         if lens.position == .back {
@@ -822,9 +1082,9 @@ final class CameraEngine: NSObject, ObservableObject {
         guard !isRecordingVideo else { return }
         if isUsingFrontCamera {
             let target = lastRearLens ?? rearLenses.first ?? currentLens
-            switchLens(to: target)
+            switchLens(to: target, preserveTargetMM: target.baseEquivalentMM)
         } else if let front = frontLensOption {
-            switchLens(to: front)
+            switchLens(to: front, preserveTargetMM: front.baseEquivalentMM)
         }
     }
 
@@ -844,8 +1104,11 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         guard !isSimulatorMode else { return }
 
-        let clampedX = max(0.0, min(1.0, normalizedPoint.x))
-        let clampedY = max(0.0, min(1.0, normalizedPoint.y))
+        let zoom = currentCropZoomFactor
+        let unzoomedX = 0.5 + (max(0.0, min(1.0, normalizedPoint.x)) - 0.5) / zoom
+        let unzoomedY = 0.5 + (max(0.0, min(1.0, normalizedPoint.y)) - 0.5) / zoom
+        let clampedX = max(0.0, min(1.0, unzoomedX))
+        let clampedY = max(0.0, min(1.0, unzoomedY))
         let devicePoint = CGPoint(
             x: clampedY,
             y: isUsingFrontCamera ? clampedX : (1.0 - clampedX)
@@ -1478,11 +1741,14 @@ final class CameraEngine: NSObject, ObservableObject {
             return
         }
 
+        let activeLUTForCapture: LUTItem? = isPureDNGNoFilterLocked ? nil : selectedLUT
         let context = PendingCaptureContext(
-            lut: selectedLUT,
+            lut: activeLUTForCapture,
             lutIntensity: lutIntensity,
             saveFormat: saveFormat,
             aspectRatio: aspectRatio,
+            cropZoomFactor: currentCropZoomFactor,
+            focalLengthText: formattedFocalMM,
             sensorBadge: sensorFormatBadge,
             jpegQuality: activeJpegQuality,
             location: activeCaptureLocation,
@@ -1496,6 +1762,14 @@ final class CameraEngine: NSObject, ObservableObject {
             let pureRawFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
                 !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
             })
+
+            // 純 Bayer RAW 拍攝時，AVFoundation 強制要求實體 device.videoZoomFactor 必須為 1.0
+            if pureRawFormat != nil, let dev = self.currentDevice, dev.videoZoomFactor != 1.0 {
+                if (try? dev.lockForConfiguration()) != nil {
+                    dev.videoZoomFactor = 1.0
+                    dev.unlockForConfiguration()
+                }
+            }
 
             let settings: AVCapturePhotoSettings
             if let rawFmt = pureRawFormat {
@@ -1591,15 +1865,16 @@ final class CameraEngine: NSObject, ObservableObject {
         hasFrontCamera = true
 
         let simLenses = [
-            CameraLensOption(id: "sim_0.5x", label: "0.5x", deviceType: .builtInUltraWideCamera, position: .back, aperture: 2.2),
-            CameraLensOption(id: "sim_1x", label: "1x", deviceType: .builtInWideAngleCamera, position: .back, aperture: 1.78),
-            CameraLensOption(id: "sim_3x", label: "3x", deviceType: .builtInTelephotoCamera, position: .back, aperture: 2.8),
-            CameraLensOption(id: "sim_5x", label: "5x", deviceType: .builtInTelephotoCamera, position: .back, aperture: 2.8)
+            CameraLensOption(id: "sim_13mm", label: "13mm", deviceType: .builtInUltraWideCamera, position: .back, aperture: 2.2, baseEquivalentMM: 13),
+            CameraLensOption(id: "sim_24mm", label: "24mm", deviceType: .builtInWideAngleCamera, position: .back, aperture: 1.78, baseEquivalentMM: 24),
+            CameraLensOption(id: "sim_77mm", label: "77mm", deviceType: .builtInTelephotoCamera, position: .back, aperture: 2.8, baseEquivalentMM: 77),
+            CameraLensOption(id: "sim_120mm", label: "120mm", deviceType: .builtInTelephotoCamera, position: .back, aperture: 2.8, baseEquivalentMM: 120)
         ]
         rearLenses = simLenses
         currentLens = simLenses[1]
         lastRearLens = simLenses[1]
-        frontLensOption = CameraLensOption(id: "sim_front", label: "Front", deviceType: .builtInWideAngleCamera, position: .front, aperture: 1.9)
+        currentEquivalentMM = 24
+        frontLensOption = CameraLensOption(id: "sim_front", label: "24mm", deviceType: .builtInWideAngleCamera, position: .front, aperture: 1.9, baseEquivalentMM: 24)
         currentAperture = 1.78
         sensorFormatBadge = "SIM RGGB 14-bit [rgg4] · 12MP"
         shortSensorSpec = "RGGB 12MP"
@@ -1611,19 +1886,13 @@ final class CameraEngine: NSObject, ObservableObject {
     private func renderSimulatorFrame() {
         guard isSimulatorMode, var img = simulatorBaseImage else { return }
 
-        let zoomScale: CGFloat
-        switch currentLens.label {
-        case "0.5x": zoomScale = 0.85
-        case "3x": zoomScale = 1.35
-        case "5x": zoomScale = 1.65
-        default: zoomScale = 1.0
-        }
-        if zoomScale != 1.0 {
+        let simOpticalScale = max(0.75, min(2.2, currentLens.baseEquivalentMM / 24.0))
+        if abs(simOpticalScale - 1.0) > 0.01 {
             let ext = img.extent
             let cx = ext.midX, cy = ext.midY
             img = img
                 .transformed(by: CGAffineTransform(translationX: -cx, y: -cy)
-                    .scaledBy(x: max(1.0, zoomScale), y: max(1.0, zoomScale))
+                    .scaledBy(x: max(1.0, simOpticalScale), y: max(1.0, simOpticalScale))
                     .translatedBy(x: cx, y: cy))
                 .cropped(to: ext)
         }
@@ -1657,32 +1926,94 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func captureSimulatedPhoto() {
         isCapturing = true
-        let chosenLUT = selectedLUT
+        let chosenLUT: LUTItem? = isPureDNGNoFilterLocked ? nil : selectedLUT
         let fmt = saveFormat
         let ratio = aspectRatio
+        let zoom = currentCropZoomFactor
+        let focalText = formattedFocalMM
         let locText = activeLocationText
 
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard let self, var img = self.simulatorBaseImage else { return }
+            guard let self, let rawBase = self.simulatorBaseImage else { return }
+
+            // 1. 無濾鏡 RAW 原圖縮圖（供 DNG 與 RAW+JPG 中的 DNG 項目使用）
+            let rawCG = self.photoCIContext.createCGImage(rawBase, from: rawBase.extent)
+            let rawUI = rawCG.map { UIImage(cgImage: $0) }
+
+            // 2. 經焦距裁切 + 比例裁切 + LUT 調色之零銳化 JPG
+            var graded = MetalCameraRenderer.centerZoomCrop(image: rawBase, zoomFactor: zoom)
+            graded = MetalCameraRenderer.centerCrop(image: graded, portraitWidthToHeight: ratio.portraitWidthToHeight)
             if let filter = chosenLUT?.makeFilter(intensity: self.lutIntensity) {
-                filter.setValue(img, forKey: kCIInputImageKey)
-                if let out = filter.outputImage { img = out }
+                filter.setValue(graded, forKey: kCIInputImageKey)
+                if let out = filter.outputImage { graded = out }
             }
-            img = MetalCameraRenderer.centerCrop(image: img, portraitWidthToHeight: ratio.portraitWidthToHeight)
-            if let cg = self.photoCIContext.createCGImage(img, from: img.extent) {
-                let uiImg = UIImage(cgImage: cg)
-                self.appendGalleryItem(CapturedPhotoSummary(
-                    previewImage: uiImg,
-                    rawImageData: uiImg.jpegData(compressionQuality: 0.96),
-                    isVideo: false,
-                    formatLabel: fmt.rawValue,
-                    bayerBadge: self.sensorFormatBadge,
-                    lutName: chosenLUT?.name ?? "OFF",
-                    resolutionText: "\(Int(img.extent.width))×\(Int(img.extent.height))",
-                    locationText: locText,
-                    timestamp: Date()
-                ))
+
+            if fmt == .dng {
+                if let rawUI {
+                    self.appendGalleryItem(CapturedPhotoSummary(
+                        previewImage: rawUI,
+                        rawImageData: rawUI.jpegData(compressionQuality: 1.0),
+                        isVideo: false,
+                        formatLabel: "DNG",
+                        bayerBadge: self.sensorFormatBadge,
+                        lutName: "RAW",
+                        resolutionText: "\(Int(rawBase.extent.width))×\(Int(rawBase.extent.height))",
+                        focalLengthText: "\(Int(self.currentLens.baseEquivalentMM.rounded()))mm",
+                        locationText: locText,
+                        timestamp: Date(),
+                        isTrueRaw: true
+                    ))
+                }
+            } else if fmt == .rawPlusJpeg {
+                if let rawUI {
+                    self.appendGalleryItem(CapturedPhotoSummary(
+                        previewImage: rawUI,
+                        rawImageData: rawUI.jpegData(compressionQuality: 1.0),
+                        isVideo: false,
+                        formatLabel: "DNG",
+                        bayerBadge: self.sensorFormatBadge,
+                        lutName: "RAW",
+                        resolutionText: "\(Int(rawBase.extent.width))×\(Int(rawBase.extent.height))",
+                        focalLengthText: "\(Int(self.currentLens.baseEquivalentMM.rounded()))mm",
+                        locationText: locText,
+                        timestamp: Date(),
+                        isTrueRaw: true
+                    ))
+                }
+                if let cg = self.photoCIContext.createCGImage(graded, from: graded.extent) {
+                    let uiImg = UIImage(cgImage: cg)
+                    self.appendGalleryItem(CapturedPhotoSummary(
+                        previewImage: uiImg,
+                        rawImageData: uiImg.jpegData(compressionQuality: 0.96),
+                        isVideo: false,
+                        formatLabel: "JPG",
+                        bayerBadge: self.sensorFormatBadge,
+                        lutName: chosenLUT?.name ?? "OFF",
+                        resolutionText: "\(Int(graded.extent.width))×\(Int(graded.extent.height))",
+                        focalLengthText: focalText,
+                        locationText: locText,
+                        timestamp: Date(),
+                        isTrueRaw: false
+                    ))
+                }
+            } else {
+                if let cg = self.photoCIContext.createCGImage(graded, from: graded.extent) {
+                    let uiImg = UIImage(cgImage: cg)
+                    self.appendGalleryItem(CapturedPhotoSummary(
+                        previewImage: uiImg,
+                        rawImageData: uiImg.jpegData(compressionQuality: 0.96),
+                        isVideo: false,
+                        formatLabel: "JPG",
+                        bayerBadge: self.sensorFormatBadge,
+                        lutName: chosenLUT?.name ?? "OFF",
+                        resolutionText: "\(Int(graded.extent.width))×\(Int(graded.extent.height))",
+                        focalLengthText: focalText,
+                        locationText: locText,
+                        timestamp: Date(),
+                        isTrueRaw: false
+                    ))
+                }
             }
             self.isCapturing = false
             self.showToast("✓ \(fmt.rawValue)")
@@ -1759,9 +2090,10 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         renderer.updateFrame(image)
 
         if isRecordingOnVideoQueue {
+            let zoomedVideoImage = MetalCameraRenderer.centerZoomCrop(image: image, zoomFactor: activeVideoCropZoom)
             if activeVideoWriter == nil, let cfg = pendingVideoConfig {
-                let evenW = max(2, (Int(image.extent.width) / 2) * 2)
-                let evenH = max(2, (Int(image.extent.height) / 2) * 2)
+                let evenW = max(2, (Int(zoomedVideoImage.extent.width) / 2) * 2)
+                let evenH = max(2, (Int(zoomedVideoImage.extent.height) / 2) * 2)
                 activeVideoWriter = LUTVideoWriter(
                     width: evenW,
                     height: evenH,
@@ -1773,7 +2105,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                 )
             }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            activeVideoWriter?.appendVideoImage(image, presentationTime: pts)
+            activeVideoWriter?.appendVideoImage(zoomedVideoImage, presentationTime: pts)
         }
     }
 }
@@ -1801,6 +2133,8 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
         let lutStrength = context?.lutIntensity ?? 1.0
         let saveFmt = context?.saveFormat ?? .jpeg
         let ratio = context?.aspectRatio ?? .fourThree
+        let cropZoom = context?.cropZoomFactor ?? 1.0
+        let focalText = context?.focalLengthText
         let sensorCode = context?.sensorBadge ?? "RAW"
         let jpegQuality = context?.jpegQuality ?? 0.96
         let captureLoc = context?.location
@@ -1812,22 +2146,47 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             rawFilter.sharpnessAmount = 0.0
             rawFilter.luminanceNoiseReductionAmount = 0.0
             rawFilter.colorNoiseReductionAmount = 0.15
+            if rawFilter.isLocalToneMapSupported {
+                rawFilter.localToneMapAmount = 0.0
+            }
             workingImage = rawFilter.outputImage
         } else {
             workingImage = CIImage(data: fileData, options: [.applyOrientationProperty: true])
         }
 
-        guard var outputImage = workingImage else {
+        guard let ungradedRawCI = workingImage else {
             Task { @MainActor [weak self] in self?.isCapturing = false }
             return
         }
 
+        let effectiveFormat: PhotoSaveFormat = isVerifiedRaw ? saveFmt : .jpeg
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+
+        // A. 若儲存包含 DNG (純 DNG 或 RAW+JPG)，準備完全無濾鏡、無數位裁切的純 RAW 原圖預覽縮圖，確保與相簿 DNG 及編輯器 100% 一致
+        var ungradedRawPreviewData: Data? = nil
+        let rawExtent = ungradedRawCI.extent
+        let rawResolutionText = "\(Int(rawExtent.width))×\(Int(rawExtent.height))"
+        if effectiveFormat == .dng || effectiveFormat == .rawPlusJpeg {
+            let maxPreviewDim: CGFloat = 1920
+            let scale = min(1.0, maxPreviewDim / max(rawExtent.width, rawExtent.height))
+            let previewCI = scale < 0.999
+                ? ungradedRawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                : ungradedRawCI
+            ungradedRawPreviewData = photoCIContext.jpegRepresentation(
+                of: previewCI,
+                colorSpace: colorSpace,
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92]
+            )
+        }
+
+        // B. 零銳化 + 等效焦距裁切 + 比例裁切 + 3D LUT 調色之廣色域 JPEG
+        var outputImage = MetalCameraRenderer.centerZoomCrop(image: ungradedRawCI, zoomFactor: cropZoom)
         outputImage = MetalCameraRenderer.centerCrop(
             image: outputImage,
             portraitWidthToHeight: ratio.portraitWidthToHeight
         )
 
-        if let lutFilter = chosenLUT?.makeFilter(intensity: lutStrength) {
+        if effectiveFormat != .dng, let lutFilter = chosenLUT?.makeFilter(intensity: lutStrength) {
             lutFilter.setValue(outputImage, forKey: kCIInputImageKey)
             if let filtered = lutFilter.outputImage {
                 outputImage = filtered
@@ -1843,20 +2202,25 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
 
         let extent = outputImage.extent
         let resolutionText = "\(Int(extent.width))×\(Int(extent.height))"
-        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
 
-        guard let processedJpegData = photoCIContext.jpegRepresentation(
-            of: outputImage,
-            colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: jpegQuality]
-        ) else {
-            Task { @MainActor [weak self] in self?.isCapturing = false }
-            return
+        let processedJpegData: Data
+        if effectiveFormat == .dng {
+            processedJpegData = ungradedRawPreviewData ?? Data()
+        } else {
+            guard let jpg = photoCIContext.jpegRepresentation(
+                of: outputImage,
+                colorSpace: colorSpace,
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: jpegQuality]
+            ) else {
+                Task { @MainActor [weak self] in self?.isCapturing = false }
+                return
+            }
+            processedJpegData = jpg
         }
 
-        let effectiveFormat: PhotoSaveFormat = isVerifiedRaw ? saveFmt : .jpeg
         let stamp = Int(Date().timeIntervalSince1970)
-        let lutTag = chosenLUT?.name ?? "OFF"
+        let lutTag = (effectiveFormat == .dng) ? "RAW" : (chosenLUT?.name ?? "OFF")
+        let rawThumbDataSnapshot = ungradedRawPreviewData
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -1881,18 +2245,73 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                 self.isCapturing = false
                 if success {
                     self.showToast("✓ \(savedTag)")
-                    if let thumbUIImage = UIImage(data: processedJpegData) {
-                        self.appendGalleryItem(CapturedPhotoSummary(
-                            previewImage: thumbUIImage,
-                            rawImageData: isVerifiedRaw ? fileData : processedJpegData,
-                            isVideo: false,
-                            formatLabel: savedTag,
-                            bayerBadge: isVerifiedRaw ? sensorCode : "YUV Standard",
-                            lutName: lutTag,
-                            resolutionText: resolutionText,
-                            locationText: locText,
-                            timestamp: Date()
-                        ))
+                    switch effectiveFormat {
+                    case .dng:
+                        if let rawPreview = rawThumbDataSnapshot.flatMap({ UIImage(data: $0) }) {
+                            self.appendGalleryItem(CapturedPhotoSummary(
+                                previewImage: rawPreview,
+                                rawImageData: fileData,
+                                isVideo: false,
+                                formatLabel: "DNG",
+                                bayerBadge: sensorCode,
+                                lutName: "RAW",
+                                resolutionText: rawResolutionText,
+                                focalLengthText: focalText,
+                                locationText: locText,
+                                timestamp: Date(),
+                                isTrueRaw: true
+                            ))
+                        }
+
+                    case .rawPlusJpeg:
+                        // 先插入 DNG 原圖、再插入套用濾鏡後的 JPG，讓相片集直接並排呈現兩張獨立檔案！
+                        if let rawPreview = rawThumbDataSnapshot.flatMap({ UIImage(data: $0) }) {
+                            self.appendGalleryItem(CapturedPhotoSummary(
+                                previewImage: rawPreview,
+                                rawImageData: fileData,
+                                isVideo: false,
+                                formatLabel: "DNG",
+                                bayerBadge: sensorCode,
+                                lutName: "RAW",
+                                resolutionText: rawResolutionText,
+                                focalLengthText: focalText,
+                                locationText: locText,
+                                timestamp: Date(),
+                                isTrueRaw: true
+                            ))
+                        }
+                        if let jpgPreview = UIImage(data: processedJpegData) {
+                            self.appendGalleryItem(CapturedPhotoSummary(
+                                previewImage: jpgPreview,
+                                rawImageData: processedJpegData,
+                                isVideo: false,
+                                formatLabel: "JPG",
+                                bayerBadge: sensorCode,
+                                lutName: lutTag,
+                                resolutionText: resolutionText,
+                                focalLengthText: focalText,
+                                locationText: locText,
+                                timestamp: Date(),
+                                isTrueRaw: false
+                            ))
+                        }
+
+                    case .jpeg:
+                        if let thumbUIImage = UIImage(data: processedJpegData) {
+                            self.appendGalleryItem(CapturedPhotoSummary(
+                                previewImage: thumbUIImage,
+                                rawImageData: processedJpegData,
+                                isVideo: false,
+                                formatLabel: "JPG",
+                                bayerBadge: isVerifiedRaw ? sensorCode : "YUV Standard",
+                                lutName: lutTag,
+                                resolutionText: resolutionText,
+                                focalLengthText: focalText,
+                                locationText: locText,
+                                timestamp: Date(),
+                                isTrueRaw: false
+                            ))
+                        }
                     }
                 } else {
                     self.showToast("Save Failed")
@@ -1910,41 +2329,25 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
     ) async -> (Bool, String) {
         do {
             try await PHPhotoLibrary.shared().performChanges {
-                let req = PHAssetCreationRequest.forAsset()
-                req.location = location
-
                 switch effectiveFormat {
                 case .jpeg:
+                    let req = PHAssetCreationRequest.forAsset()
+                    req.location = location
                     let jpgOpts = PHAssetResourceCreationOptions()
                     jpgOpts.uniformTypeIdentifier = "public.jpeg"
                     jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
                     req.addResource(with: .photo, data: jpegData, options: jpgOpts)
 
                 case .dng:
+                    let req = PHAssetCreationRequest.forAsset()
+                    req.location = location
                     let rawOpts = PHAssetResourceCreationOptions()
                     rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
                     rawOpts.originalFilename = "ZSC_\(stamp).DNG"
                     req.addResource(with: .photo, data: rawData, options: rawOpts)
 
                 case .rawPlusJpeg:
-                    let jpgOpts = PHAssetResourceCreationOptions()
-                    jpgOpts.uniformTypeIdentifier = "public.jpeg"
-                    jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
-                    req.addResource(with: .photo, data: jpegData, options: jpgOpts)
-
-                    let rawOpts = PHAssetResourceCreationOptions()
-                    rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
-                    rawOpts.originalFilename = "ZSC_\(stamp).DNG"
-                    req.addResource(with: .alternatePhoto, data: rawData, options: rawOpts)
-                }
-            }
-            return (true, effectiveFormat.rawValue)
-        } catch {
-            guard effectiveFormat == .rawPlusJpeg else {
-                return (false, effectiveFormat.rawValue)
-            }
-            do {
-                try await PHPhotoLibrary.shared().performChanges {
+                    // 直接在系統相簿與 App 內各自建立兩張獨立相片：1 張純 DNG 原圖 + 1 張套用濾鏡後的零銳化 JPG
                     let reqRaw = PHAssetCreationRequest.forAsset()
                     reqRaw.location = location
                     let rawOpts = PHAssetResourceCreationOptions()
@@ -1954,12 +2357,15 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
 
                     let reqJpg = PHAssetCreationRequest.forAsset()
                     reqJpg.location = location
-                    reqJpg.addResource(with: .photo, data: jpegData, options: nil)
+                    let jpgOpts = PHAssetResourceCreationOptions()
+                    jpgOpts.uniformTypeIdentifier = "public.jpeg"
+                    jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
+                    reqJpg.addResource(with: .photo, data: jpegData, options: jpgOpts)
                 }
-                return (true, "DNG+JPG")
-            } catch {
-                return (false, effectiveFormat.rawValue)
             }
+            return (true, effectiveFormat == .rawPlusJpeg ? "RAW + JPG" : effectiveFormat.rawValue)
+        } catch {
+            return (false, effectiveFormat.rawValue)
         }
     }
 }

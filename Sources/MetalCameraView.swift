@@ -11,6 +11,7 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
     private nonisolated let frameLock = NSLock()
     nonisolated(unsafe) private var latestImage: CIImage?
     nonisolated(unsafe) private var targetPortraitRatio: CGFloat = 3.0 / 4.0
+    nonisolated(unsafe) private var currentZoomFactor: CGFloat = 1.0
     nonisolated(unsafe) private var displayMode: ViewfinderDisplayMode = .cropFit
     nonisolated(unsafe) weak var previewLayer: CALayer?
     nonisolated(unsafe) var onPreviewLayerReady: (@Sendable () -> Void)?
@@ -34,6 +35,15 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
     nonisolated func setTargetPortraitRatio(_ ratio: CGFloat) {
         frameLock.lock()
         targetPortraitRatio = ratio
+        frameLock.unlock()
+        Task { @MainActor [weak self] in
+            self?.mtkView?.setNeedsDisplay()
+        }
+    }
+
+    nonisolated func setZoomFactor(_ zoom: CGFloat) {
+        frameLock.lock()
+        currentZoomFactor = max(1.0, zoom)
         frameLock.unlock()
         Task { @MainActor [weak self] in
             self?.mtkView?.setNeedsDisplay()
@@ -65,6 +75,7 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         frameLock.lock()
         let rawImage = latestImage
         let ratio = targetPortraitRatio
+        let zoom = currentZoomFactor
         let mode = displayMode
         frameLock.unlock()
 
@@ -77,12 +88,13 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         let drawableSize = view.drawableSize
         guard drawableSize.width > 1, drawableSize.height > 1 else { return }
 
+        let zoomedImage = Self.centerZoomCrop(image: rawImage, zoomFactor: zoom)
         let blackBG = CIImage(color: CIColor.black).cropped(to: CGRect(origin: .zero, size: drawableSize))
         let composited: CIImage
 
         switch mode {
         case .cropFit:
-            let cropped = Self.centerCrop(image: rawImage, portraitWidthToHeight: ratio)
+            let cropped = Self.centerCrop(image: zoomedImage, portraitWidthToHeight: ratio)
             let ext = cropped.extent
             let scale = min(drawableSize.width / ext.width, drawableSize.height / ext.height)
             let scaled = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -91,9 +103,9 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
             composited = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).composited(over: blackBG)
 
         case .fullScreenFill:
-            let ext = rawImage.extent
+            let ext = zoomedImage.extent
             let scale = max(drawableSize.width / ext.width, drawableSize.height / ext.height)
-            let scaled = rawImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let scaled = zoomedImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let tx = (drawableSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
             let ty = (drawableSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
             composited = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).composited(over: blackBG)
@@ -109,6 +121,26 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
+    }
+
+    nonisolated static func centerZoomCrop(image: CIImage, zoomFactor: CGFloat) -> CIImage {
+        let z = max(1.0, zoomFactor)
+        guard z > 1.005 else { return image }
+        let ext = image.extent
+        guard ext.width > 2, ext.height > 2 else { return image }
+        let newW = max(2.0, ext.width / z)
+        let newH = max(2.0, ext.height / z)
+        let cropRect = CGRect(
+            x: ext.origin.x + (ext.width - newW) / 2.0,
+            y: ext.origin.y + (ext.height - newH) / 2.0,
+            width: newW,
+            height: newH
+        ).integral
+        let cropped = image.cropped(to: cropRect)
+        return cropped.transformed(by: CGAffineTransform(
+            translationX: -cropped.extent.origin.x,
+            y: -cropped.extent.origin.y
+        ))
     }
 
     nonisolated static func centerCrop(image: CIImage, portraitWidthToHeight: CGFloat) -> CIImage {

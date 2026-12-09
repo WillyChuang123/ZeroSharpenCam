@@ -146,6 +146,9 @@ final class AppSettingsStore: NSObject, ObservableObject {
     @AppStorage("mirrorFrontPhoto") var mirrorFrontPhoto: Bool = true {
         didSet { objectWillChange.send() }
     }
+    @AppStorage("preserveLastCameraSettings") var preserveLastCameraSettings: Bool = true {
+        didSet { objectWillChange.send() }
+    }
 
     @AppStorage("videoResolution") var videoResolutionRaw: String = VideoResolutionOption.uhd4K.rawValue {
         didSet { objectWillChange.send() }

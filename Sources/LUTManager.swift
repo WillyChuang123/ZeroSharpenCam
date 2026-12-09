@@ -171,29 +171,49 @@ enum LUTManager {
         guard let urls = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else {
             return
         }
-        for url in urls where url.lastPathComponent.hasPrefix("ZSC_VID_") {
+        for url in urls where url.lastPathComponent.hasPrefix("ZSC_VID_") || url.lastPathComponent.hasPrefix("ZSC_SHARE_") {
             try? FileManager.default.removeItem(at: url)
         }
     }
 
     /// 載入無限循環捲軸順序：
-    /// [內建 3 字母底片 (NEG/GLD/AIR/MNO) -> 系統 3 字母濾鏡 (CHR...TNL) -> 外部 .cube -> 自訂風格 (排在環尾端，因此在環狀捲軸上剛好緊貼在 index 0「原圖」的左方！)]
+    /// [官方富士 ETERNA / ETERNA-BB + 精選富士與理光 GR 街拍底片 -> 系統 3 字母濾鏡 (CHR...TNL) -> 外部 .cube -> 自訂風格 (排在環尾端，緊貼在 index 0「原圖」左方！)]
     static func loadAllLUTs(lang: AppLanguage = .zhHant) -> [LUTItem] {
         var items: [LUTItem] = []
 
-        // 1. 內建 4 組零銳化底片預設 (3 字母代號：NEG / GLD / AIR / MNO)
+        // 1. Bundle 內建官方富士 3D LUT (經 F-Log/F-Gamut 校準轉換之 ETN.cube / EBB.cube) 及其他隨附 .cube
+        var handledBundleFiles = Set<String>()
+        let officialBundledMeta: [(file: String, code: String, zh: String, en: String)] = [
+            ("ETN", "ETN", "富士官方 ETERNA", "Fuji Official Eterna"),
+            ("EBB", "EBB", "富士官方 ETERNA 跳漂", "Fuji Eterna Bleach")
+        ]
+        for entry in officialBundledMeta {
+            if let url = Bundle.main.url(forResource: entry.file, withExtension: "cube"),
+               let parsed = parseCubeFile(
+                   at: url,
+                   sourceKind: .builtIn,
+                   overrideDisplayName: entry.code,
+                   subtitle: lang == .zhHant ? entry.zh : entry.en
+               ) {
+                items.append(parsed)
+                handledBundleFiles.insert(url.lastPathComponent)
+            }
+        }
+
+        // 2. 內建富士 (Fujifilm) 與理光 (Ricoh GR) 街拍底片模擬陣容
         items.append(contentsOf: buildFilmPresetLUTs(lang: lang))
 
-        // 2. 系統 CoreImage 經典濾鏡 (3 字母代號：CHR / FDE / INS / PRC / TRF / NOR / TNL)
-        items.append(contentsOf: buildSystemPhotoFilterLUTs(lang: lang))
-
-        // 3. Bundle 內建 .cube
+        // 3. 其他 Bundle 內建 .cube（若有額外放入）
         if let bundleURLs = Bundle.main.urls(forResourcesWithExtension: "cube", subdirectory: nil) {
             let bundled = bundleURLs
+                .filter { !handledBundleFiles.contains($0.lastPathComponent) }
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
                 .compactMap { parseCubeFile(at: $0, sourceKind: .builtIn) }
             items.append(contentsOf: bundled)
         }
+
+        // 4. 系統 CoreImage 經典濾鏡 (3 字母代號：CHR / FDE / INS / PRC / TRF / NOR / TNL)
+        items.append(contentsOf: buildSystemPhotoFilterLUTs(lang: lang))
 
         let metas = loadCustomStyleMetas()
         let customFilenames = Set(metas.map(\.filename))
@@ -586,28 +606,151 @@ enum LUTManager {
         }
     }
 
-    // MARK: - 內建 4 組底片 LUT (統一 3 字母帥氣代號：NEG / GLD / AIR / MNO)
+    // MARK: - 精選富士 (Fujifilm) 與理光 (Ricoh GR) 手機街拍底片模擬 (統一 3 字母代號)
     private static func buildFilmPresetLUTs(lang: AppLanguage) -> [LUTItem] {
         [
+            // --- Fujifilm 富士街拍系列 ---
             makeProceduralLUT(
-                id: "builtin_classic_neg",
-                name: "NEG",
-                subtitle: lang == .zhHant ? "經典負片" : "Classic"
+                id: "builtin_fuji_classic_chrome",
+                name: "FCC",
+                subtitle: lang == .zhHant ? "富士 Classic Chrome" : "Fuji Classic Chrome"
             ) { r, g, b in
-                let cr = filmCurve(r, contrast: 1.12, lift: 0.025)
-                let cg = filmCurve(g, contrast: 1.08, lift: 0.028)
-                let cb = filmCurve(b, contrast: 1.04, lift: 0.035)
-                let lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+                // 紀實雜誌正片：沉穩暗部反差、低飽和青灰藍天與橄欖綠葉、溫潤金棕膚色
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                let sLum = sCurve(lum, strength: 1.18, toeLift: 0.014, shoulderRoll: 0.035)
+                let gain = lum > 0.001 ? (sLum / lum) : 1.0
+                var cr = r * gain, cg = g * gain, cb = b * gain
+                // 降低整體飽和至 ~0.82 並注入青綠橄欖紀實偏色
+                cr = sLum + (cr - sLum) * 0.84
+                cg = sLum + (cg - sLum) * 0.80
+                cb = sLum + (cb - sLum) * 0.78
+                let shadowW = max(0, 1.0 - sLum * 1.9)
+                let midW = max(0, 1.0 - abs(sLum - 0.5) * 2.0)
                 return (
-                    clamp(cr * 1.03 + lum * 0.015 - (1.0 - lum) * 0.015, 0, 1),
-                    clamp(cg * 0.99 + (1.0 - lum) * 0.012, 0, 1),
-                    clamp(cb * 0.94 + (1.0 - lum) * 0.028, 0, 1)
+                    clamp(cr + midW * 0.012 - shadowW * 0.010, 0, 1),
+                    clamp(cg + midW * 0.004 + shadowW * 0.006, 0, 1),
+                    clamp(cb - midW * 0.016 + shadowW * 0.014, 0, 1)
                 )
             },
             makeProceduralLUT(
+                id: "builtin_fuji_classic_neg",
+                name: "FCN",
+                subtitle: lang == .zhHant ? "富士 Classic Neg" : "Fuji Classic Neg"
+            ) { r, g, b in
+                // Superia 經典負片：高色彩反差、冷青綠暗部 + 暖橘紅亮部
+                let cr = sCurve(r, strength: 1.22, toeLift: 0.018, shoulderRoll: 0.025)
+                let cg = sCurve(g, strength: 1.15, toeLift: 0.026, shoulderRoll: 0.030)
+                let cb = sCurve(b, strength: 1.10, toeLift: 0.030, shoulderRoll: 0.045)
+                let lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+                let shadowW = max(0, 1.0 - lum * 2.1)
+                let highW = max(0, (lum - 0.42) * 1.7)
+                // 紅橙色微向硃砂偏移，暗部偏冷青綠
+                let nr = lum + (cr - lum) * 0.90 + highW * 0.022 - shadowW * 0.018
+                let ng = lum + (cg - lum) * 0.86 + shadowW * 0.014 + highW * 0.005
+                let nb = lum + (cb - lum) * 0.85 + shadowW * 0.020 - highW * 0.024
+                return (clamp(nr, 0, 1), clamp(ng, 0, 1), clamp(nb, 0, 1))
+            },
+            makeProceduralLUT(
+                id: "builtin_fuji_astia",
+                name: "AST",
+                subtitle: lang == .zhHant ? "富士 Astia 柔和" : "Fuji Astia Soft"
+            ) { r, g, b in
+                // 柔和人像正片：溫和亮部過渡、通透粉潤膚色、清澈青藍天空
+                let cr = filmCurve(r, contrast: 1.03, lift: 0.018)
+                let cg = filmCurve(g, contrast: 1.04, lift: 0.016)
+                let cb = filmCurve(b, contrast: 1.05, lift: 0.018)
+                let lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+                let nr = lum + (cr - lum) * 1.06 + 0.008
+                let ng = lum + (cg - lum) * 1.04 + (cb > cr ? 0.010 : 0.002)
+                let nb = lum + (cb - lum) * 1.08
+                return (clamp(nr, 0, 1), clamp(ng, 0, 1), clamp(nb, 0, 1))
+            },
+            makeProceduralLUT(
+                id: "builtin_fuji_velvia",
+                name: "VEL",
+                subtitle: lang == .zhHant ? "富士 Velvia 鮮豔" : "Fuji Velvia Vivid"
+            ) { r, g, b in
+                // 風景反轉片：濃厚飽和度、深邃藍天與濃郁翠綠、紮實黑位
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                let sLum = sCurve(lum, strength: 1.20, toeLift: 0.004, shoulderRoll: 0.020)
+                let gain = lum > 0.001 ? (sLum / lum) : 1.0
+                let cr = r * gain, cg = g * gain, cb = b * gain
+                // 保護高飽和不溢出的自適應增艷
+                let maxC = max(cr, max(cg, cb)), minC = min(cr, min(cg, cb))
+                let chroma = maxC - minC
+                let satBoost: Float = 1.26 - chroma * 0.16
+                return (
+                    clamp(sLum + (cr - sLum) * satBoost + 0.006, 0, 1),
+                    clamp(sLum + (cg - sLum) * satBoost, 0, 1),
+                    clamp(sLum + (cb - sLum) * (satBoost + 0.04), 0, 1)
+                )
+            },
+            makeProceduralLUT(
+                id: "builtin_fuji_acros",
+                name: "ACR",
+                subtitle: lang == .zhHant ? "富士 Acros 黑白" : "Fuji Acros B&W"
+            ) { r, g, b in
+                // Neopan Acros 銀鹽黑白：細膩綠色正色性感光權重與綿密暗部灰階
+                let lum = 0.265 * r + 0.635 * g + 0.100 * b
+                let acros = sCurve(lum, strength: 1.18, toeLift: 0.010, shoulderRoll: 0.022)
+                return (acros, acros, clamp(acros * 0.995, 0, 1))
+            },
+
+            // --- Ricoh GR 理光街拍系列 ---
+            makeProceduralLUT(
+                id: "builtin_ricoh_positive",
+                name: "RGP",
+                subtitle: lang == .zhHant ? "理光 GR 正片" : "Ricoh GR Positive"
+            ) { r, g, b in
+                // Ricoh GR III 正片：深沉濃郁街拍反差、乾淨鮮明正紅、微帶冷青深邃暗部與黃綠葉色
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                let sLum = sCurve(lum, strength: 1.24, toeLift: 0.006, shoulderRoll: 0.032)
+                let gain = lum > 0.001 ? (sLum / lum) : 1.0
+                var cr = r * gain, cg = g * gain, cb = b * gain
+                cr = sLum + (cr - sLum) * 1.16
+                cg = sLum + (cg - sLum) * 1.12
+                cb = sLum + (cb - sLum) * 1.15
+                let shadowW = max(0, 1.0 - sLum * 2.2)
+                let greenDom = max(0, cg - max(cr, cb))
+                return (
+                    clamp(cr + greenDom * 0.10 - shadowW * 0.010, 0, 1),
+                    clamp(cg + greenDom * 0.04, 0, 1),
+                    clamp(cb + shadowW * 0.016 - greenDom * 0.08, 0, 1)
+                )
+            },
+            makeProceduralLUT(
+                id: "builtin_ricoh_negative",
+                name: "RGN",
+                subtitle: lang == .zhHant ? "理光 GR 負片" : "Ricoh GR Negative"
+            ) { r, g, b in
+                // Ricoh GR III 負片：溫潤懷舊奶調、微霧灰黑位、珊瑚橘紅與藍青綠葉
+                let cr = filmCurve(r, contrast: 0.96, lift: 0.042)
+                let cg = filmCurve(g, contrast: 0.95, lift: 0.038)
+                let cb = filmCurve(b, contrast: 0.93, lift: 0.034)
+                let lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+                let redDom = max(0, cr - cg)
+                let greenDom = max(0, cg - cr)
+                let nr = lum + (cr - lum) * 0.85 + 0.014
+                let ng = lum + (cg - lum) * 0.84 + redDom * 0.08 + 0.006
+                let nb = lum + (cb - lum) * 0.82 + greenDom * 0.10 - 0.008
+                return (clamp(nr, 0, 1), clamp(ng, 0, 1), clamp(nb, 0, 1))
+            },
+            makeProceduralLUT(
+                id: "builtin_ricoh_hibw",
+                name: "RGB",
+                subtitle: lang == .zhHant ? "理光 GR 高反差黑白" : "Ricoh Hi-Contrast B&W"
+            ) { r, g, b in
+                // 森山大道風格高反差黑白：紅濾鏡壓暗藍天權重 + 強烈黑白對撞 S 曲線
+                let lum = 0.420 * r + 0.480 * g + 0.100 * b
+                let stark = sCurve(lum, strength: 1.48, toeLift: 0.0, shoulderRoll: 0.008)
+                return (stark, stark, stark)
+            },
+
+            // --- 經典暖金與日系清透 ---
+            makeProceduralLUT(
                 id: "builtin_warm_gold",
                 name: "GLD",
-                subtitle: lang == .zhHant ? "暖調金裝" : "Gold 200"
+                subtitle: lang == .zhHant ? "柯達暖調金裝" : "Kodak Gold 200"
             ) { r, g, b in
                 let cr = filmCurve(r, contrast: 1.08, lift: 0.020)
                 let cg = filmCurve(g, contrast: 1.06, lift: 0.018)
@@ -621,7 +764,7 @@ enum LUTManager {
             makeProceduralLUT(
                 id: "builtin_airy_cyan",
                 name: "AIR",
-                subtitle: lang == .zhHant ? "清透日系" : "Airy Cyan"
+                subtitle: lang == .zhHant ? "清透日系空氣" : "Airy Cyan"
             ) { r, g, b in
                 let cr = filmCurve(r, contrast: 0.94, lift: 0.042)
                 let cg = filmCurve(g, contrast: 0.97, lift: 0.048)
@@ -631,17 +774,24 @@ enum LUTManager {
                     clamp(cg * 1.015, 0, 1),
                     clamp(cb * 1.035, 0, 1)
                 )
-            },
-            makeProceduralLUT(
-                id: "builtin_silver_mono",
-                name: "MNO",
-                subtitle: lang == .zhHant ? "銀鹽黑白" : "Monochrome"
-            ) { r, g, b in
-                let lum = 0.285 * r + 0.605 * g + 0.110 * b
-                let silver = filmCurve(lum, contrast: 1.16, lift: 0.022)
-                return (silver, silver, clamp(silver * 0.992, 0, 1))
             }
         ]
+    }
+
+    private static func sCurve(_ x: Float, strength: Float, toeLift: Float, shoulderRoll: Float) -> Float {
+        let clamped = clamp(x, 0, 1)
+        // Smooth logistic-like S-curve anchored near 0.46 middle gray
+        let pivot: Float = 0.46
+        let shifted: Float
+        if clamped < pivot {
+            let t = clamped / pivot
+            shifted = pivot * powf(t, strength)
+        } else {
+            let t = (1.0 - clamped) / (1.0 - pivot)
+            shifted = 1.0 - (1.0 - pivot) * powf(t, strength * 0.92)
+        }
+        let compressed = toeLift + shifted * (1.0 - toeLift - shoulderRoll)
+        return clamp(compressed, 0, 1)
     }
 
     private static func makeProceduralLUT(

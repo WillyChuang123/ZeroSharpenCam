@@ -7,11 +7,15 @@ struct ContentView: View {
     @StateObject private var cam = CameraEngine()
     @StateObject private var settings = AppSettingsStore()
 
-    // 對焦框與小太陽狀態
+    // 對焦框、小太陽與雙指無段變焦狀態
     @State private var focusPoint: CGPoint?
     @State private var showFocusBox = false
     @State private var evDragStart: Float? = nil
     @State private var isDraggingViewfinderEV = false
+    @State private var pinchBaseFocalMM: CGFloat? = nil
+    @State private var isAdjustingFocalZoom = false
+    @State private var focalBarDragAnchorMM: CGFloat? = nil
+    @State private var lastHapticFocalPreset: Int? = nil
 
     // 懸浮毛玻璃介面狀態
     @State private var isControlsHidden = false
@@ -80,6 +84,10 @@ struct ContentView: View {
         .onAppear {
             cam.reloadLUTCatalog(lang: settings.language)
             syncSettingsToEngine()
+            cam.restorePersistedCameraStateIfNeeded(
+                enabled: settings.preserveLastCameraSettings,
+                lang: settings.language
+            )
         }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "zerosharpencam" else { return }
@@ -216,6 +224,7 @@ struct ContentView: View {
         cam.activeVideoStabilization = settings.videoStabilization
         cam.activeRecordAudio = settings.recordAudio
         cam.activeMirrorFrontPhoto = settings.mirrorFrontPhoto
+        cam.activePreserveLastSettings = settings.preserveLastCameraSettings
     }
 
     private func fireTickHaptic() {
@@ -257,8 +266,9 @@ struct ContentView: View {
                         handleTapToFocus(at: pt, in: cropFrame, lock: true)
                     }
                     .gesture(
-                        DragGesture(minimumDistance: 12)
+                        DragGesture(minimumDistance: 14)
                             .onChanged { value in
+                                guard pinchBaseFocalMM == nil else { return }
                                 if evDragStart == nil {
                                     evDragStart = cam.evBias
                                     isDraggingViewfinderEV = true
@@ -275,6 +285,36 @@ struct ContentView: View {
                                 Task { @MainActor in
                                     try? await Task.sleep(nanoseconds: 550_000_000)
                                     isDraggingViewfinderEV = false
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onChanged { scale in
+                                if pinchBaseFocalMM == nil {
+                                    pinchBaseFocalMM = cam.currentEquivalentMM
+                                    isAdjustingFocalZoom = true
+                                    evDragStart = nil
+                                    isDraggingViewfinderEV = false
+                                }
+                                let base = pinchBaseFocalMM ?? cam.currentEquivalentMM
+                                let targetMM = base * scale
+                                cam.setEquivalentFocalLength(targetMM, persist: false)
+                                let roundedMM = Int(cam.currentEquivalentMM.rounded())
+                                if cam.quickFocalPresetsMM.contains(roundedMM), lastHapticFocalPreset != roundedMM {
+                                    lastHapticFocalPreset = roundedMM
+                                    fireTickHaptic()
+                                }
+                            }
+                            .onEnded { _ in
+                                pinchBaseFocalMM = nil
+                                lastHapticFocalPreset = nil
+                                cam.persistCurrentCameraStateIfEnabled()
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 450_000_000)
+                                    if pinchBaseFocalMM == nil && focalBarDragAnchorMM == nil {
+                                        isAdjustingFocalZoom = false
+                                    }
                                 }
                             }
                     )
@@ -337,6 +377,12 @@ struct ContentView: View {
     }
 
     private var activeFloatingHUDContent: (title: String, value: String)? {
+        if isAdjustingFocalZoom {
+            return (
+                settings.tr("等效焦距", "Focal Length"),
+                cam.formattedFocalMM
+            )
+        }
         if isScrubbingLUTIntensity, let lut = cam.selectedLUT {
             return (
                 cam.localizedLUTName(lut, lang: settings.language),
@@ -387,10 +433,17 @@ struct ContentView: View {
             Spacer(minLength: 0)
 
             // 3. 最左邊新增自訂風格按鈕 + 無限循環漸層切換 LUT 捲軸
-            if showFilterMenu && !isControlsHidden {
+            if showFilterMenu && !isControlsHidden && !cam.isPureDNGNoFilterLocked {
                 infiniteGradientLUTDialCard
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
+            }
+
+            // 3.5 經典等效焦距快速切換列 (13 / 24 / 26 / 28 / 35 / 50 / 望遠 mm + 左右滑動無段變焦)
+            if !isControlsHidden {
+                quickFocalLengthBar
+                    .padding(.horizontal, 14)
+                    .transition(AnyTransition.opacity)
             }
 
             // 4. 五大光學參數毛玻璃列
@@ -451,7 +504,11 @@ struct ContentView: View {
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.3))
 
-                    if let lut = cam.selectedLUT {
+                    if cam.isPureDNGNoFilterLocked {
+                        Text("RAW")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.yellow.opacity(0.85))
+                    } else if let lut = cam.selectedLUT {
                         Text("\(cam.localizedLUTName(lut, lang: settings.language)) \(Int((cam.lutIntensity * 100).rounded()))%")
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundColor(.yellow)
@@ -537,9 +594,9 @@ struct ContentView: View {
 
     private var topPrimarySpecText: String {
         if cam.captureMode == .video {
-            return "\(settings.videoResolution.rawValue) \(settings.videoFPS.rawValue)"
+            return "\(settings.videoResolution.rawValue) \(settings.videoFPS.rawValue) · \(cam.formattedFocalMM)"
         }
-        return "\(cam.shortSensorSpec) · \(cam.saveFormat.shortTag)"
+        return "\(cam.shortSensorSpec) · \(cam.formattedFocalMM)"
     }
 
     // MARK: - 2. 上方毛玻璃快捷膠囊
@@ -547,11 +604,11 @@ struct ContentView: View {
         HStack(spacing: 6) {
             GlassCapsuleItem(
                 icon: nil,
-                label: cam.isUsingFrontCamera ? settings.tr("前鏡", "Front") : cam.currentLens.label,
-                isHighlighted: cam.currentLens.label != "1x" || cam.isUsingFrontCamera
+                label: cam.formattedFocalMM,
+                isHighlighted: abs(cam.currentEquivalentMM - cam.currentLens.baseEquivalentMM) > 0.6 || cam.isUsingFrontCamera
             ) {
                 fireTickHaptic()
-                cam.cycleNextRearLens()
+                cam.cycleNextFocalPreset()
             }
 
             if cam.captureMode == .photo {
@@ -573,9 +630,11 @@ struct ContentView: View {
                     isHighlighted: cam.saveFormat != .jpeg
                 ) {
                     fireTickHaptic()
-                    let all = PhotoSaveFormat.allCases
-                    if let idx = all.firstIndex(of: cam.saveFormat) {
-                        cam.saveFormat = all[(idx + 1) % all.count]
+                    cam.cycleSaveFormat(lang: settings.language)
+                    if cam.isPureDNGNoFilterLocked {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showFilterMenu = false
+                        }
                     }
                 }
 
@@ -963,6 +1022,83 @@ struct ContentView: View {
         .frame(width: 52, height: 36)
     }
 
+    // MARK: - 3.5 經典等效焦距快速切換列 (支援點選 26/28/35/50mm 快速切換 + 左右拖曳無段變焦)
+    private var quickFocalLengthBar: some View {
+        let presets = cam.quickFocalPresetsMM
+        let currentRounded = Int(cam.currentEquivalentMM.rounded())
+        let matchesPreset = presets.contains(where: { abs($0 - currentRounded) <= 1 })
+
+        return HStack(spacing: 4) {
+            ForEach(presets, id: \.self) { mm in
+                let isSelected = abs(currentRounded - mm) <= 1
+                Button {
+                    fireTickHaptic()
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        cam.setEquivalentFocalLength(CGFloat(mm))
+                    }
+                } label: {
+                    Text(isSelected ? "\(currentRounded)mm" : "\(mm)")
+                        .font(.system(size: isSelected ? 11 : 10.5, weight: isSelected ? .heavy : .semibold, design: .monospaced))
+                        .padding(.horizontal, isSelected ? 9 : 7)
+                        .padding(.vertical, 5)
+                        .background(
+                            isSelected
+                                ? Color.yellow
+                                : Color.white.opacity(0.08)
+                        )
+                        .foregroundColor(isSelected ? .black : .white.opacity(0.88))
+                        .clipShape(Capsule())
+                }
+            }
+
+            if !matchesPreset {
+                Text("\(currentRounded)mm")
+                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.yellow)
+                    .foregroundColor(.black)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+        )
+        .gesture(
+            DragGesture(minimumDistance: 10)
+                .onChanged { val in
+                    if focalBarDragAnchorMM == nil {
+                        focalBarDragAnchorMM = cam.currentEquivalentMM
+                        isAdjustingFocalZoom = true
+                    }
+                    let anchor = focalBarDragAnchorMM ?? cam.currentEquivalentMM
+                    // 指數比例無段平滑變焦：向右滑放大焦距、向左滑縮小焦距
+                    let factor = pow(2.0, Double(val.translation.width) / 135.0)
+                    cam.setEquivalentFocalLength(anchor * CGFloat(factor), persist: false)
+                    let rounded = Int(cam.currentEquivalentMM.rounded())
+                    if presets.contains(rounded), lastHapticFocalPreset != rounded {
+                        lastHapticFocalPreset = rounded
+                        fireTickHaptic()
+                    }
+                }
+                .onEnded { _ in
+                    focalBarDragAnchorMM = nil
+                    lastHapticFocalPreset = nil
+                    cam.persistCurrentCameraStateIfEnabled()
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        if pinchBaseFocalMM == nil && focalBarDragAnchorMM == nil {
+                            isAdjustingFocalZoom = false
+                        }
+                    }
+                }
+        )
+    }
+
     // MARK: - 4. 五大光學參數毛玻璃列
     private var proOpticalGlassStrip: some View {
         HStack(spacing: 4) {
@@ -1264,14 +1400,15 @@ struct ContentView: View {
     }
 
     private var bottomRightLUTButton: some View {
-        let hasLUT = (cam.selectedLUT != nil)
-        let isActive = hasLUT || showFilterMenu
+        let isDngLocked = cam.isPureDNGNoFilterLocked
+        let hasLUT = !isDngLocked && (cam.selectedLUT != nil)
+        let isActive = !isDngLocked && (hasLUT || showFilterMenu)
 
         return VStack(spacing: 1) {
-            Image(systemName: "camera.filters")
+            Image(systemName: isDngLocked ? "lock" : "camera.filters")
                 .symbolRenderingMode(.monochrome)
-                .font(.system(size: 14, weight: .medium))
-            Text(hasLUT ? cam.localizedLUTName(cam.selectedLUT, lang: settings.language) : "LUT")
+                .font(.system(size: 13, weight: .medium))
+            Text(isDngLocked ? "RAW" : (hasLUT ? cam.localizedLUTName(cam.selectedLUT, lang: settings.language) : "LUT"))
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .lineLimit(1)
         }
@@ -1285,7 +1422,11 @@ struct ContentView: View {
                 Circle().fill(.ultraThinMaterial)
             }
         }
-        .foregroundColor(isScrubbingLUTIntensity ? .black : (isActive ? .yellow : .white))
+        .foregroundColor(
+            isScrubbingLUTIntensity
+                ? .black
+                : (isDngLocked ? .white.opacity(0.45) : (isActive ? .yellow : .white))
+        )
         .clipShape(Circle())
         .overlay(
             Circle().stroke(isActive ? Color.yellow.opacity(0.5) : Color.white.opacity(0.18), lineWidth: 0.7)
@@ -1293,6 +1434,14 @@ struct ContentView: View {
         .contentShape(Circle())
         .onTapGesture {
             fireTickHaptic()
+            if isDngLocked {
+                showFilterMenu = false
+                cam.showToast(settings.tr(
+                    "純 DNG 模式固定無濾鏡原圖（切回 JPG 或 R+J 即可套用濾鏡）",
+                    "Pure DNG records ungraded RAW (switch to JPG or R+J for LUTs)"
+                ))
+                return
+            }
             withAnimation(.easeInOut(duration: 0.18)) {
                 if isControlsHidden { isControlsHidden = false }
                 showFilterMenu.toggle()
@@ -1302,7 +1451,7 @@ struct ContentView: View {
             LongPressGesture(minimumDuration: 0.18)
                 .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
                 .onChanged { value in
-                    guard cam.selectedLUT != nil else { return }
+                    guard !isDngLocked, cam.selectedLUT != nil else { return }
                     switch value {
                     case .second(true, nil):
                         if !isScrubbingLUTIntensity {

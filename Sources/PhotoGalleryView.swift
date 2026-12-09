@@ -9,7 +9,6 @@ struct PhotoGalleryView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var albumPickerItems: [PhotosPickerItem] = []
-    @State private var editingTarget: CapturedPhotoSummary? = nil
     @State private var showDeniedAlert = false
 
     private let columns = [
@@ -30,11 +29,10 @@ struct PhotoGalleryView: View {
                         LazyVGrid(columns: columns, spacing: 4) {
                             ForEach(cam.galleryItems) { item in
                                 NavigationLink {
-                                    GalleryPhotoDetailView(
-                                        summary: item,
+                                    GalleryZoomPhotoView(
+                                        initialSummary: item,
                                         cam: cam,
-                                        settings: settings,
-                                        onStartEditing: { editingTarget = item }
+                                        settings: settings
                                     )
                                 } label: {
                                     galleryGridCell(item)
@@ -81,14 +79,6 @@ struct PhotoGalleryView: View {
                     "請先於 iOS 系統設定開啟「相簿讀寫權限」，即可將手機相簿中的照片加入此處編輯與提取風格。",
                     "Please grant Photo Library access in iOS Settings to add photos from your album."
                 ))
-            }
-            .fullScreenCover(item: $editingTarget) { target in
-                PhotoEditorView(
-                    cam: cam,
-                    settings: settings,
-                    initialImage: target.previewImage,
-                    initialRawData: target.rawImageData
-                )
             }
         }
         .preferredColorScheme(.dark)
@@ -156,8 +146,8 @@ struct PhotoGalleryView: View {
                 .foregroundColor(.white.opacity(0.85))
 
             Text(settings.tr(
-                "拍攝後的純 RAW 照片與影片會顯示於此；您也可以在授權相簿後點擊右上角「加入相片」匯入既有照片編輯。",
-                "Photos & videos shot in this session appear here. Grant Photo access at top-right to import album photos for editing."
+                "拍攝後的 DNG 底片、套用濾鏡相片與暗房編輯成品皆會顯示於此；點擊照片即可直接雙指放大檢視細節、分享或編輯。",
+                "Captured DNG RAWs, LUT JPEGs, and edited photos appear here. Tap any photo to pinch-to-zoom, share, or edit."
             ))
             .font(.system(size: 12))
             .foregroundColor(.gray)
@@ -167,7 +157,9 @@ struct PhotoGalleryView: View {
     }
 
     private func galleryGridCell(_ item: CapturedPhotoSummary) -> some View {
-        GeometryReader { geo in
+        let showLUTTag = !item.isVideo && item.lutName != "OFF" && item.lutName != "RAW" && item.lutName != "原圖"
+
+        return GeometryReader { geo in
             ZStack(alignment: .bottomLeading) {
                 Image(uiImage: item.previewImage)
                     .resizable()
@@ -175,19 +167,20 @@ struct PhotoGalleryView: View {
                     .frame(width: geo.size.width, height: geo.size.width)
                     .clipped()
 
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     if item.isVideo {
                         Image(systemName: "video")
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 8, weight: .bold))
                     }
-                    Text(item.formatLabel)
-                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    Text(showLUTTag ? "\(item.formatLabel)·\(item.lutName)" : item.formatLabel)
+                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
-                .background(Color.black.opacity(0.72))
-                .foregroundColor(.yellow)
+                .background(Color.black.opacity(0.75))
+                .foregroundColor(item.formatLabel == "DNG" ? .orange : .yellow)
                 .clipShape(Capsule())
                 .padding(5)
             }
@@ -197,43 +190,314 @@ struct PhotoGalleryView: View {
     }
 }
 
-// MARK: - 單張相片詳細資訊檢視頁（瀏覽驗證規格並進入暗房編輯）
-private struct GalleryPhotoDetailView: View {
-    let summary: CapturedPhotoSummary
+// MARK: - 點擊相片直接進入全螢幕放大檢視器 (雙指縮放 + 雙擊放大 + 底部原生分享 / 編輯 / 資訊 / 刪除)
+private struct GalleryZoomPhotoView: View {
+    let initialSummary: CapturedPhotoSummary
     @ObservedObject var cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
-    let onStartEditing: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var currentSummary: CapturedPhotoSummary
+    @State private var showOverlayChrome = true
+    @State private var showInfoSheet = false
+    @State private var showEditorCover = false
+    @State private var sharePayload: ShareSheetPayload? = nil
+
+    init(initialSummary: CapturedPhotoSummary, cam: CameraEngine, settings: AppSettingsStore) {
+        self.initialSummary = initialSummary
+        self.cam = cam
+        self.settings = settings
+        _currentSummary = State(initialValue: initialSummary)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            // 核心：原生 UIScrollView 高幀率雙指無段放大 (1x ~ 6x) 與雙擊放大檢視器
+            ZoomablePhotoScrollView(image: currentSummary.previewImage) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showOverlayChrome.toggle()
+                }
+            }
+            .ignoresSafeArea()
+
+            // 上下懸浮毛玻璃工具列（單擊照片可隨時隱藏以全螢幕檢視顆粒與細節）
+            if showOverlayChrome {
+                VStack {
+                    Spacer()
+
+                    bottomFloatingActionToolbar
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 18)
+                }
+                .transition(AnyTransition.opacity)
+            }
+        }
+        .navigationTitle(headerBadgeTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(showOverlayChrome ? .visible : .hidden, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    showInfoSheet = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .symbolRenderingMode(.monochrome)
+                        .foregroundColor(.white)
+                }
+            }
+        }
+        .sheet(isPresented: $showInfoSheet) {
+            GalleryMetadataInfoSheet(summary: currentSummary, settings: settings)
+                .presentationDetents([.medium, .large])
+                .preferredColorScheme(.dark)
+        }
+        .sheet(item: $sharePayload, onDismiss: {
+            cleanupTempShareFiles()
+        }) { payload in
+            ActivityShareSheet(items: payload.items)
+                .ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $showEditorCover) {
+            PhotoEditorView(
+                cam: cam,
+                settings: settings,
+                initialImage: currentSummary.previewImage,
+                initialRawData: currentSummary.rawImageData,
+                onSavedEditedSummary: { newlyEdited in
+                    // 編輯儲存後立即切換顯示最新成品，同時原本的 DNG 也完整保留在相片集清單中！
+                    currentSummary = newlyEdited
+                }
+            )
+        }
+    }
+
+    private var headerBadgeTitle: String {
+        var parts: [String] = [currentSummary.formatLabel]
+        if let focal = currentSummary.focalLengthText {
+            parts.append(focal)
+        }
+        if currentSummary.lutName != "OFF" && currentSummary.lutName != "RAW" && currentSummary.lutName != "原圖" {
+            parts.append(currentSummary.lutName)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var bottomFloatingActionToolbar: some View {
+        HStack(spacing: 14) {
+            // 1. 原生系統分享 (AirDrop / LINE / 訊息 / 儲存到檔案，免額外權限)
+            Button {
+                prepareAndPresentShareSheet()
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "square.and.arrow.up")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(settings.tr("分享", "Share"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .foregroundColor(.white)
+            }
+
+            // 2. 進入暗房編輯
+            if !currentSummary.isVideo {
+                Button {
+                    showEditorCover = true
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "slider.horizontal.3")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(settings.tr("編輯", "Edit"))
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(Color.yellow)
+                    .foregroundColor(.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+
+            // 3. 檢視光學與 RAW 驗證資訊
+            Button {
+                showInfoSheet = true
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "info.circle")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(settings.tr("資訊", "Info"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .foregroundColor(.white)
+            }
+
+            // 4. 從本次相片集移除
+            Button(role: .destructive) {
+                cam.removeGalleryItem(currentSummary)
+                dismiss()
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "trash")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(settings.tr("移除", "Remove"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .foregroundColor(.red.opacity(0.92))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.2), lineWidth: 0.6)
+        )
+    }
+
+    private func prepareAndPresentShareSheet() {
+        let tmpDir = FileManager.default.temporaryDirectory
+        let stamp = Int(currentSummary.timestamp.timeIntervalSince1970)
+        if let rawData = currentSummary.rawImageData {
+            let ext = (currentSummary.formatLabel == "DNG" || currentSummary.isTrueRaw) ? "DNG" : "JPG"
+            let fileURL = tmpDir.appendingPathComponent("ZSC_SHARE_\(stamp).\(ext)")
+            try? FileManager.default.removeItem(at: fileURL)
+            if (try? rawData.write(to: fileURL, options: .atomic)) != nil {
+                sharePayload = ShareSheetPayload(items: [fileURL])
+                return
+            }
+        }
+        sharePayload = ShareSheetPayload(items: [currentSummary.previewImage])
+    }
+
+    private func cleanupTempShareFiles() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
+        for url in urls where url.lastPathComponent.hasPrefix("ZSC_SHARE_") {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+// MARK: - 原生 UIScrollView 雙指放大 (1x ~ 6x) 與雙擊 2.5x 檢視器
+private struct ZoomablePhotoScrollView: UIViewRepresentable {
+    let image: UIImage
+    let onSingleTap: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSingleTap: onSingleTap)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scrollView = UIScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 6.0
+        scrollView.bouncesZoom = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.backgroundColor = .black
+        scrollView.contentInsetAdjustmentBehavior = .never
+
+        let imageView = UIImageView(image: image)
+        imageView.contentMode = .scaleAspectFit
+        imageView.clipsToBounds = true
+        imageView.isUserInteractionEnabled = true
+        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        scrollView.addSubview(imageView)
+        context.coordinator.imageView = imageView
+        context.coordinator.scrollView = scrollView
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
+
+        return scrollView
+    }
+
+    func updateUIView(_ scrollView: UIScrollView, context: Context) {
+        if context.coordinator.imageView?.image !== image {
+            scrollView.setZoomScale(1.0, animated: false)
+            context.coordinator.imageView?.image = image
+        }
+        context.coordinator.imageView?.frame = scrollView.bounds
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        weak var imageView: UIImageView?
+        weak var scrollView: UIScrollView?
+        let onSingleTap: () -> Void
+
+        init(onSingleTap: @escaping () -> Void) {
+            self.onSingleTap = onSingleTap
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            imageView
+        }
+
+        @objc func handleSingleTap() {
+            onSingleTap()
+        }
+
+        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard let scrollView else { return }
+            if scrollView.zoomScale > 1.05 {
+                scrollView.setZoomScale(1.0, animated: true)
+            } else {
+                let point = recognizer.location(in: imageView)
+                let targetScale: CGFloat = 2.6
+                let w = scrollView.bounds.width / targetScale
+                let h = scrollView.bounds.height / targetScale
+                let zoomRect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
+                scrollView.zoom(to: zoomRect, animated: true)
+            }
+        }
+    }
+}
+
+// MARK: - iOS 原生分享面板 (免額外權限，支援 AirDrop / LINE / 儲存到檔案)
+private struct ShareSheetPayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - 光學與純 Bayer RAW 驗證資訊面板 (點選「資訊」彈出)
+private struct GalleryMetadataInfoSheet: View {
+    let summary: CapturedPhotoSummary
+    @ObservedObject var settings: AppSettingsStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                Image(uiImage: summary.previewImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 420)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(.horizontal)
-
-                if !summary.isVideo {
-                    Button(action: onStartEditing) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "slider.horizontal.3")
-                                .symbolRenderingMode(.monochrome)
-                            Text(settings.tr("進入暗房編輯與套用濾鏡", "Edit Photo & Apply Filters"))
-                                .fontWeight(.bold)
-                        }
-                        .font(.system(size: 14))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(Color.yellow)
-                        .foregroundColor(.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .padding(.horizontal)
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Image(systemName: "checkmark.circle")
                             .symbolRenderingMode(.monochrome)
@@ -246,6 +510,9 @@ private struct GalleryPhotoDetailView: View {
                     Divider().background(Color.white.opacity(0.15))
 
                     GalleryInfoRow(label: settings.tr("檔案類型", "Format"), value: summary.formatLabel)
+                    if let focal = summary.focalLengthText {
+                        GalleryInfoRow(label: settings.tr("等效焦距", "Focal Length"), value: focal)
+                    }
                     GalleryInfoRow(label: settings.tr("解析度規格", "Dimensions"), value: summary.resolutionText)
                     GalleryInfoRow(label: settings.tr("套用濾鏡", "Applied LUT"), value: summary.lutName)
                     if let loc = summary.locationText {
@@ -259,7 +526,7 @@ private struct GalleryPhotoDetailView: View {
                             )
                         } else {
                             GalleryInfoRow(
-                                label: settings.tr("系統銳化 / 亮度塗抹", "Sharpening / Lum NR"),
+                                label: settings.tr("系統銳化 / 亮度塗抹 / 局部色調映射", "Sharpening / Lum NR / Local Tone Map"),
                                 value: "0.0"
                             )
                         }
@@ -269,22 +536,17 @@ private struct GalleryPhotoDetailView: View {
                 .padding(16)
                 .background(Color.white.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .padding(.horizontal)
+                .padding()
             }
-            .padding(.vertical)
-        }
-        .background(Color.black.ignoresSafeArea())
-        .navigationTitle(settings.tr("相片資訊", "Photo Info"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button(role: .destructive) {
-                    cam.removeGalleryItem(summary)
-                    dismiss()
-                } label: {
-                    Image(systemName: "trash")
-                        .symbolRenderingMode(.monochrome)
-                        .foregroundColor(.red)
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle(settings.tr("相片光學資訊", "Optical & RAW Info"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(settings.tr("完成", "Done")) {
+                        dismiss()
+                    }
+                    .foregroundColor(.yellow)
                 }
             }
         }

@@ -95,15 +95,15 @@ struct TutorialGuideView: View {
 
             GuideCard(
                 icon: "hand.tap.fill",
-                title: settings.tr("4. 對焦曝光、一鍵淨空與暗房編輯", "4. Focus/EV, Clean View & Darkroom Editor"),
+                title: settings.tr("4. 等效焦距縮放、相片放大分享與暗房", "4. Focal Zoom (mm), Lightbox Share & Darkroom"),
                 bullets: [
                     settings.tr(
-                        "點選畫面對焦、上下滑動觀景窗調整 EV 曝光補償（點擊頂部 EV 數字可歸零）；長按畫面 0.5 秒可鎖定 AE/AF。",
-                        "Tap viewfinder to focus, drag vertically for EV compensation (tap top EV readout to zero), or long-press 0.5s for AE/AF Lock."
+                        "畫面支援雙指無段縮放與「26 / 28 / 35 / 50mm」經典等效焦距快速切換；點選畫面對焦、上下滑動調 EV 補償，長按 0.5 秒鎖定 AE/AF。",
+                        "Pinch viewfinder or tap 26 / 28 / 35 / 50mm presets to zoom in 35mm equivalent focal length. Tap to focus, drag vertically for EV."
                     ),
                     settings.tr(
-                        "點右上角「👁️」可一鍵隱藏所有懸浮按鈕以淨空構圖；點左下角「編輯器」圖示可隨時開啟零銳化暗房調整曝光、高光陰影、底片顆粒與 LUT。",
-                        "Tap top-right '👁️' for unobstructed framing. Open the built-in Editor anytime to re-grade DNG RAW or library photos."
+                        "左下角進入「相片集」點擊照片可直接雙指／雙擊放大檢視細節、呼叫 iOS 原生分享面板，或進入暗房編輯（編輯成品會同步存入 App 相片集與系統相簿）。",
+                        "Tap any photo in Gallery for full-screen pinch-to-zoom, native iOS Share Sheet, or Darkroom editing (saved to both App Gallery & iOS Photos)."
                     )
                 ]
             )

@@ -206,6 +206,7 @@ struct PhotoEditorView: View {
     @ObservedObject var settings: AppSettingsStore
     let initialImage: UIImage?
     let initialRawData: Data?
+    var onSavedEditedSummary: ((CapturedPhotoSummary) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -728,6 +729,9 @@ struct PhotoEditorView: View {
                rawFilter.sharpnessAmount = 0.0
                rawFilter.luminanceNoiseReductionAmount = 0.0
                rawFilter.colorNoiseReductionAmount = 0.15
+               if rawFilter.isLocalToneMapSupported {
+                   rawFilter.localToneMapAmount = 0.0
+               }
                return rawFilter.outputImage
            }()) {
             isRawSource = true
@@ -775,33 +779,63 @@ struct PhotoEditorView: View {
         let lang = settings.language
         let ciBox = SendableCIImageBox(ciImage: full)
 
+        let wasRaw = isRawSource
+
         Task { @MainActor in
             let jpegData = await Task.detached(priority: .userInitiated) {
                 PhotoEditPipeline.encodeJPEG(ciImage: ciBox.ciImage, params: currentParams, quality: quality)
             }.value
 
-            guard let jpegData else {
+            guard let jpegData, let editedUI = UIImage(data: jpegData) else {
                 isSaving = false
                 return
             }
 
+            let pixelW = Int(editedUI.size.width * editedUI.scale)
+            let pixelH = Int(editedUI.size.height * editedUI.scale)
+            let lutLabel = currentParams.selectedLUT?.name ?? (lang == .zhHant ? "暗房調色" : "EDITED")
+            let editedSummary = CapturedPhotoSummary(
+                previewImage: editedUI,
+                rawImageData: jpegData,
+                isVideo: false,
+                formatLabel: "JPG",
+                bayerBadge: wasRaw
+                    ? (lang == .zhHant ? "RAW 暗房零銳化顯影" : "RAW Darkroom 0-Sharpen")
+                    : (lang == .zhHant ? "暗房零二次銳化調色" : "Darkroom Graded"),
+                lutName: lutLabel,
+                resolutionText: "\(pixelW)×\(pixelH)",
+                focalLengthText: nil,
+                locationText: nil,
+                timestamp: Date(),
+                isImportedFromAlbum: false,
+                isTrueRaw: false
+            )
+
+            // 1. 立即同步寫入 App 內相片集，讓編輯成品直接出現在 App 內！
+            cam.appendGalleryItem(editedSummary)
+            onSavedEditedSummary?(editedSummary)
+
+            // 2. 同步寫入手機系統相簿
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
                 isSaving = false
-                showTemporaryBanner(lang == .zhHant ? "請開啟相簿權限" : "Photo Permission Needed")
+                showTemporaryBanner(lang == .zhHant ? "✓ 已存入 App 相片集（開啟相簿權限可同步至系統相簿）" : "✓ Saved in App Gallery")
                 return
             }
 
             do {
                 try await PHPhotoLibrary.shared().performChanges {
                     let req = PHAssetCreationRequest.forAsset()
-                    req.addResource(with: .photo, data: jpegData, options: nil)
+                    let opts = PHAssetResourceCreationOptions()
+                    opts.uniformTypeIdentifier = "public.jpeg"
+                    opts.originalFilename = "ZSC_EDIT_\(Int(Date().timeIntervalSince1970)).JPG"
+                    req.addResource(with: .photo, data: jpegData, options: opts)
                 }
                 isSaving = false
-                showTemporaryBanner(lang == .zhHant ? "✓ 已另存成品至相簿" : "✓ Saved Copy")
+                showTemporaryBanner(lang == .zhHant ? "✓ 已同步存入 App 相片集與手機相簿" : "✓ Saved to App & iOS Photos")
             } catch {
                 isSaving = false
-                showTemporaryBanner(lang == .zhHant ? "儲存失敗" : "Save Failed")
+                showTemporaryBanner(lang == .zhHant ? "已存入 App 相片集（系統相簿寫入失敗）" : "Saved in App Gallery")
             }
         }
     }
