@@ -10,6 +10,8 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
 
     private let frameLock = NSLock()
     private var latestImage: CIImage?
+    private var targetPortraitRatio: CGFloat = 3.0 / 4.0
+    private var displayMode: ViewfinderDisplayMode = .cropFit
     weak var mtkView: MTKView?
 
     override init() {
@@ -27,6 +29,24 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
+    func setTargetPortraitRatio(_ ratio: CGFloat) {
+        frameLock.lock()
+        targetPortraitRatio = ratio
+        frameLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.mtkView?.setNeedsDisplay()
+        }
+    }
+
+    func setDisplayMode(_ mode: ViewfinderDisplayMode) {
+        frameLock.lock()
+        displayMode = mode
+        frameLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.mtkView?.setNeedsDisplay()
+        }
+    }
+
     func updateFrame(_ image: CIImage) {
         frameLock.lock()
         latestImage = image
@@ -41,27 +61,46 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         frameLock.lock()
-        let image = latestImage
+        let rawImage = latestImage
+        let ratio = targetPortraitRatio
+        let mode = displayMode
         frameLock.unlock()
 
-        guard let image,
+        guard let rawImage,
               let commandQueue,
               let ciContext,
               let drawable = view.currentDrawable,
               let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
         let drawableSize = view.drawableSize
-        let imageExtent = image.extent
+        guard drawableSize.width > 1, drawableSize.height > 1 else { return }
 
-        // Aspect-Fill 置中裁切計算，確保畫面滿版不變形
-        let scale = max(drawableSize.width / imageExtent.width, drawableSize.height / imageExtent.height)
-        let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let tx = (drawableSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
-        let ty = (drawableSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
-        let finalImage = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty))
+        let blackBG = CIImage(color: CIColor.black).cropped(to: CGRect(origin: .zero, size: drawableSize))
+        let composited: CIImage
+
+        switch mode {
+        case .cropFit:
+            // 裁切顯示：先依拍攝比例精準裁切，再置中 Aspect-Fit 完整顯示實際成片邊界
+            let cropped = Self.centerCrop(image: rawImage, portraitWidthToHeight: ratio)
+            let ext = cropped.extent
+            let scale = min(drawableSize.width / ext.width, drawableSize.height / ext.height)
+            let scaled = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let tx = (drawableSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
+            let ty = (drawableSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
+            composited = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).composited(over: blackBG)
+
+        case .fullScreenFill:
+            // 自動全螢幕：滿版填滿整個螢幕 (Aspect-Fill)，由介面構圖框標示裁切範圍
+            let ext = rawImage.extent
+            let scale = max(drawableSize.width / ext.width, drawableSize.height / ext.height)
+            let scaled = rawImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let tx = (drawableSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
+            let ty = (drawableSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
+            composited = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).composited(over: blackBG)
+        }
 
         ciContext.render(
-            finalImage,
+            composited,
             to: drawable.texture,
             commandBuffer: commandBuffer,
             bounds: CGRect(origin: .zero, size: drawableSize),
@@ -70,6 +109,29 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
+    }
+
+    static func centerCrop(image: CIImage, portraitWidthToHeight: CGFloat) -> CIImage {
+        let ext = image.extent
+        guard ext.width > 0, ext.height > 0 else { return image }
+
+        let isPortrait = ext.height >= ext.width
+        let desiredAspect = isPortrait ? portraitWidthToHeight : (1.0 / portraitWidthToHeight)
+        let currentAspect = ext.width / ext.height
+
+        var cropRect = ext
+        if abs(currentAspect - desiredAspect) > 0.005 {
+            if currentAspect > desiredAspect {
+                let newWidth = ext.height * desiredAspect
+                cropRect.origin.x = ext.origin.x + (ext.width - newWidth) / 2.0
+                cropRect.size.width = newWidth
+            } else {
+                let newHeight = ext.width / desiredAspect
+                cropRect.origin.y = ext.origin.y + (ext.height - newHeight) / 2.0
+                cropRect.size.height = newHeight
+            }
+        }
+        return image.cropped(to: cropRect.integral)
     }
 }
 
@@ -82,7 +144,7 @@ struct MetalCameraView: UIViewRepresentable {
         view.framebufferOnly = false
         view.isPaused = true
         view.enableSetNeedsDisplay = true
-        view.contentMode = .scaleAspectFill
+        view.contentMode = .scaleAspectFit
         view.backgroundColor = .black
         renderer.mtkView = view
         return view

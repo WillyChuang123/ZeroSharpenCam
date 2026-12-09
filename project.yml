@@ -15,13 +15,25 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        NSCameraUsageDescription: "拍攝純 Bayer RAW 照片與即時預覽濾鏡"
-        NSPhotoLibraryAddUsageDescription: "儲存零銳化調色後的照片至相簿"
+        NSCameraUsageDescription: "拍攝純 Bayer RAW 照片、錄製即時 LUT 影片與預覽濾鏡"
+        NSPhotoLibraryAddUsageDescription: "儲存零銳化調色後的照片、原始 DNG 底片與影片至相簿"
+        NSPhotoLibraryUsageDescription: "傳入相片進行暗房編輯或自動提取色調儲存為專屬風格"
+        NSLocationWhenInUseUsageDescription: "於觀景窗顯示即時拍攝位置，並依您的設定決定是否寫入 GPS 座標"
+        NSMicrophoneUsageDescription: "於拍攝影片時同步錄製現場聲音"
+        UIFileSharingEnabled: false
+        LSSupportsOpeningDocumentsInPlace: false
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
+        CFBundleURLTypes:
+          - CFBundleURLName: com.local.ZeroSharpenCam
+            CFBundleURLSchemes:
+              - zerosharpencam
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.local.ZeroSharpenCam
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "2.1"
+        CURRENT_PROJECT_VERSION: "5"
         SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"

@@ -1,170 +1,1371 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 import UIKit
 
 struct ContentView: View {
     @StateObject private var cam = CameraEngine()
+    @StateObject private var settings = AppSettingsStore()
 
+    // 對焦框與小太陽狀態
     @State private var focusPoint: CGPoint?
     @State private var showFocusBox = false
-    @State private var dragStartEV: Float?
-    @State private var isAdjustingEV = false
+    @State private var evDragStart: Float? = nil
+    @State private var isDraggingViewfinderEV = false
 
-    private let haptic = UIImpactFeedbackGenerator(style: .medium)
+    // 懸浮毛玻璃介面狀態
+    @State private var isControlsHidden = false
+    @State private var showFilterMenu = false
+    @State private var showSettingsSheet = false
+    @State private var showGallerySheet = false
+
+    // 長按上下滑動微調狀態
+    @State private var scrubbingManualParam: ManualParameter? = nil
+    @State private var manualDragAnchor: Double? = nil
+    @State private var isScrubbingLUTIntensity = false
+    @State private var lutDragAnchor: Float? = nil
+
+    // 無限循環漸層 LUT 捲軸狀態
+    @State private var wheelDragOffsetX: CGFloat = 0
+
+    // 匯入 .cube 與最左側新增自訂風格（上限 3 組，新增於原圖左方）
+    @State private var showCubeFileImporter = false
+    @State private var newStylePhotoItem: PhotosPickerItem? = nil
+    @State private var pendingStylePhoto: UIImage? = nil
+    @State private var showStyleNamingAlert = false
+    @State private var styleNameDraft: String = ""
+    @State private var renamingStyleTarget: LUTItem? = nil
+
+    private let shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let tickHaptic = UISelectionFeedbackGenerator()
+
+    private static var cubeContentTypes: [UTType] {
+        var types: [UTType] = [.data, .item]
+        if let cube = UTType(filenameExtension: "cube") {
+            types.insert(cube, at: 0)
+        }
+        return types
+    }
+
+    /// 環狀無限捲軸項目：index 0 為 nil (原圖/OFF)，右方為 3 字母底片與系統濾鏡，末端（即環狀 index -1 原圖正左方！）為最多 3 組自訂風格
+    private var circularLUTRing: [LUTItem?] {
+        [nil] + cam.availableLUTs
+    }
+
+    private var currentRingIndex: Int {
+        guard let sel = cam.selectedLUT else { return 0 }
+        if let idx = cam.availableLUTs.firstIndex(where: { $0.id == sel.id }) {
+            return idx + 1
+        }
+        return 0
+    }
 
     var body: some View {
         ZStack {
-            // 1. Metal 即時 LUT 觀景窗 + 手勢區
-            GeometryReader { geo in
+            Color.black.ignoresSafeArea()
+
+            // 底層 1：固定全螢幕觀景窗 (任何選單或按鈕開關皆絕不改變影像大小)
+            fixedViewfinderLayer
+                .ignoresSafeArea()
+
+            // 頂層 2：懸浮毛玻璃介面
+            floatingGlassOverlay
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            cam.reloadLUTCatalog(lang: settings.language)
+            syncSettingsToEngine()
+        }
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == "zerosharpencam" else { return }
+            let host = url.host?.lowercased() ?? ""
+            if host == "video" {
+                cam.setCaptureMode(.video, lang: settings.language)
+            } else if host == "photo" {
+                cam.setCaptureMode(.photo, lang: settings.language)
+            }
+        }
+        .fileImporter(
+            isPresented: $showCubeFileImporter,
+            allowedContentTypes: Self.cubeContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let first = urls.first {
+                cam.importCubeLUT(from: first, lang: settings.language)
+            }
+        }
+        .task(id: newStylePhotoItem) {
+            guard let item = newStylePhotoItem else { return }
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let uiImg = UIImage(data: data) {
+                pendingStylePhoto = uiImg
+                renamingStyleTarget = nil
+                styleNameDraft = "C0\(cam.customStyleCount + 1)"
+                showStyleNamingAlert = true
+            }
+            newStylePhotoItem = nil
+        }
+        .alert(
+            renamingStyleTarget != nil
+                ? settings.tr("重新命名自訂風格", "Rename Custom Style")
+                : settings.tr("新增自訂風格 (\(cam.customStyleCount + 1)/3)", "New Custom Style (\(cam.customStyleCount + 1)/3)"),
+            isPresented: $showStyleNamingAlert
+        ) {
+            TextField(settings.tr("輸入簡短代號或名稱（可留預設）", "Short code or name"), text: $styleNameDraft)
+            Button(settings.tr("取消", "Cancel"), role: .cancel) {
+                pendingStylePhoto = nil
+                renamingStyleTarget = nil
+            }
+            Button(settings.tr("儲存", "Save")) {
+                if let target = renamingStyleTarget {
+                    cam.renameCustomStyle(target, newName: styleNameDraft, lang: settings.language)
+                    renamingStyleTarget = nil
+                } else if let img = pendingStylePhoto {
+                    cam.addCustomStyle(img, customName: styleNameDraft, lang: settings.language)
+                    pendingStylePhoto = nil
+                }
+            }
+        } message: {
+            Text(settings.tr(
+                "最多可新增 3 組自訂風格，儲存後會自動排列在「原圖」左方。",
+                "Up to 3 custom styles can be saved directly to the left of Original."
+            ))
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            SettingsView(settings: settings, cam: cam)
+        }
+        .sheet(isPresented: $showGallerySheet) {
+            PhotoGalleryView(cam: cam, settings: settings)
+        }
+    }
+
+    private func syncSettingsToEngine() {
+        cam.renderer.setDisplayMode(settings.displayMode)
+        cam.activeJpegQuality = settings.jpegQuality.compressionValue
+        cam.activeCaptureLocation = settings.embedLocationEXIF ? settings.latestLocation : nil
+        cam.activeLocationText = settings.liveLocationText.isEmpty ? nil : settings.liveLocationText
+        cam.activeVideoResolution = settings.videoResolution
+        cam.activeVideoFPS = settings.videoFPS
+        cam.activeVideoCodec = settings.videoCodec
+        cam.activeVideoStabilization = settings.videoStabilization
+        cam.activeRecordAudio = settings.recordAudio
+    }
+
+    private func fireTickHaptic() {
+        if settings.hapticsEnabled {
+            tickHaptic.selectionChanged()
+        }
+    }
+
+    private func fireImpactHaptic() {
+        if settings.hapticsEnabled {
+            shutterHaptic.impactOccurred()
+        }
+    }
+
+    // MARK: - 底層固定觀景窗
+    private var fixedViewfinderLayer: some View {
+        GeometryReader { geo in
+            let activeRatio: CGFloat = (cam.captureMode == .video)
+                ? (9.0 / 16.0)
+                : cam.aspectRatio.portraitWidthToHeight
+            let cropFrame = calculateActiveCropRect(in: geo.size, portraitRatio: activeRatio)
+
+            ZStack {
                 MetalCameraView(renderer: cam.renderer)
-                    .ignoresSafeArea()
+                    .frame(width: geo.size.width, height: geo.size.height)
                     .contentShape(Rectangle())
                     .onTapGesture { location in
-                        let normalized = CGPoint(
-                            x: location.x / geo.size.width,
-                            y: location.y / geo.size.height
-                        )
-                        cam.focus(at: normalized)
-                        triggerFocusAnimation(at: location)
+                        if showFilterMenu {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showFilterMenu = false
+                            }
+                            return
+                        }
+                        handleTapToFocus(at: location, in: cropFrame)
+                    }
+                    .onLongPressGesture(minimumDuration: 0.5) {
+                        let pt = focusPoint ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                        fireImpactHaptic()
+                        handleTapToFocus(at: pt, in: cropFrame, lock: true)
                     }
                     .gesture(
-                        DragGesture(minimumDistance: 15)
+                        DragGesture(minimumDistance: 12)
                             .onChanged { value in
-                                if dragStartEV == nil {
-                                    dragStartEV = cam.evBias
-                                    isAdjustingEV = true
+                                if evDragStart == nil {
+                                    evDragStart = cam.evBias
+                                    isDraggingViewfinderEV = true
+                                    showFocusBox = true
+                                    if focusPoint == nil {
+                                        focusPoint = CGPoint(x: geo.size.width / 2, y: geo.size.height * 0.45)
+                                    }
                                 }
                                 let delta = -Float(value.translation.height) / 140.0
-                                cam.setExposureBias((dragStartEV ?? 0) + delta)
+                                cam.setExposureBias((evDragStart ?? 0) + delta)
                             }
                             .onEnded { _ in
-                                dragStartEV = nil
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                    isAdjustingEV = false
+                                evDragStart = nil
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                                    isDraggingViewfinderEV = false
                                 }
                             }
                     )
 
-                // 對焦框動畫
-                if showFocusBox, let pt = focusPoint {
+                ZStack {
                     Rectangle()
-                        .stroke(Color.yellow, lineWidth: 1.5)
-                        .frame(width: 72, height: 72)
-                        .position(pt)
-                        .transition(.scale(scale: 1.25).combined(with: .opacity))
-                }
-            }
-            .ignoresSafeArea()
-
-            // 2. 上下操作介面
-            VStack {
-                // 頂部狀態與 EV 指示器
-                HStack(spacing: 8) {
-                    Text(cam.statusText)
-                        .font(.caption).bold()
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(.black.opacity(0.6))
-                        .foregroundColor(.white)
-                        .clipShape(Capsule())
-
-                    if abs(cam.evBias) > 0.05 || isAdjustingEV {
-                        Button(action: { cam.setExposureBias(0.0) }) {
-                            Text(String(format: "EV %+.1f", cam.evBias))
-                                .font(.caption.monospacedDigit()).bold()
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(Color.yellow.opacity(0.9))
-                                .foregroundColor(.black)
-                                .clipShape(Capsule())
-                        }
-                    }
-                }
-                .padding(.top, 12)
-
-                Spacer()
-
-                // 鏡頭切換膠囊 (0.5x / 1x)
-                if cam.hasUltraWide {
-                    HStack(spacing: 8) {
-                        ForEach(CameraLens.allCases) { lens in
-                            Button(action: { cam.switchLens(to: lens) }) {
-                                Text(lens.rawValue)
-                                    .font(.caption.bold())
-                                    .frame(width: 38, height: 38)
-                                    .background(cam.currentLens == lens ? Color.yellow : Color.black.opacity(0.55))
-                                    .foregroundColor(cam.currentLens == lens ? .black : .white)
-                                    .clipShape(Circle())
-                            }
-                        }
-                    }
-                    .padding(.bottom, 12)
-                }
-
-                // 多組 .cube 濾鏡橫向切換器
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        LUTChip(title: "原圖", isSelected: cam.selectedLUT == nil) {
-                            cam.selectedLUT = nil
-                        }
-                        ForEach(cam.availableLUTs) { lut in
-                            LUTChip(title: lut.name, isSelected: cam.selectedLUT == lut) {
-                                cam.selectedLUT = lut
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                }
-                .padding(.bottom, 18)
-
-                // 快門按鈕
-                Button(action: {
-                    haptic.impactOccurred()
-                    cam.capturePureRaw()
-                }) {
-                    Circle()
-                        .strokeBorder(.white, lineWidth: 4)
-                        .background(
-                            Circle()
-                                .fill(cam.isCapturing ? .gray : .white.opacity(0.9))
-                                .padding(6)
+                        .strokeBorder(
+                            Color.white.opacity(settings.displayMode == .fullScreenFill ? 0.35 : 0.18),
+                            lineWidth: settings.displayMode == .fullScreenFill ? 1.0 : 0.7
                         )
-                        .frame(width: 76, height: 76)
+
+                    if settings.showGridLines {
+                        GridOverlayShape()
+                            .stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                    }
                 }
-                .disabled(cam.isCapturing)
-                .padding(.bottom, 28)
+                .frame(width: cropFrame.width, height: cropFrame.height)
+                .position(x: cropFrame.midX, y: cropFrame.midY)
+                .allowsHitTesting(false)
+
+                if showFocusBox, let pt = focusPoint {
+                    FocusSunReticle(evBias: cam.evBias, isLocked: cam.isAEAFLocked)
+                        .position(
+                            x: min(max(55, pt.x), geo.size.width - 65),
+                            y: min(max(95, pt.y), geo.size.height - 150)
+                        )
+                        .allowsHitTesting(false)
+                }
+
+                // 中央毛玻璃浮動數值 HUD
+                if let hud = activeFloatingHUDContent {
+                    VStack(spacing: 4) {
+                        Text(hud.title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.yellow)
+                        Text(hud.value)
+                            .font(.system(size: 22, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(.ultraThinMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+                    )
+                    .allowsHitTesting(false)
+                }
+
+                if cam.countdownRemaining > 0 {
+                    Text("\(cam.countdownRemaining)")
+                        .font(.system(size: 86, weight: .heavy, design: .rounded))
+                        .foregroundColor(.yellow)
+                        .shadow(color: .black.opacity(0.65), radius: 12)
+                        .allowsHitTesting(false)
+                }
             }
         }
-        .preferredColorScheme(.dark)
     }
 
-    private func triggerFocusAnimation(at point: CGPoint) {
-        focusPoint = point
+    private var activeFloatingHUDContent: (title: String, value: String)? {
+        if isScrubbingLUTIntensity, let lut = cam.selectedLUT {
+            return (
+                cam.localizedLUTName(lut, lang: settings.language),
+                "\(Int((cam.lutIntensity * 100).rounded()))%"
+            )
+        }
+        if let param = scrubbingManualParam {
+            return (
+                param.title(lang: settings.language),
+                formattedManualValue(for: param)
+            )
+        }
+        if isDraggingViewfinderEV {
+            return (
+                "EV",
+                String(format: "%+.1f", cam.evBias)
+            )
+        }
+        return nil
+    }
+
+    // MARK: - 頂層懸浮毛玻璃介面
+    private var floatingGlassOverlay: some View {
+        VStack(spacing: 9) {
+            // 1. 寬版精簡頂部規格列 (搭配 3 字母濾鏡代號固定寬度，乾淨俐落)
+            topMinimalTelemetryRow
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+
+            // 2. 上方毛玻璃快捷膠囊群
+            if !isControlsHidden {
+                integratedGlassControlCapsule
+                    .padding(.horizontal, 14)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            if let toast = cam.toastMessage {
+                Text(toast)
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial)
+                    .foregroundColor(.yellow)
+                    .clipShape(Capsule())
+                    .transition(.opacity)
+            }
+
+            Spacer(minLength: 0)
+
+            // 3. 最左邊新增自訂風格按鈕 + 無限循環漸層切換 LUT 捲軸
+            if showFilterMenu && !isControlsHidden {
+                infiniteGradientLUTDialCard
+                    .padding(.horizontal, 14)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomRight)))
+            }
+
+            // 4. 五大光學參數毛玻璃列
+            if !isControlsHidden {
+                proOpticalGlassStrip
+                    .padding(.horizontal, 14)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            // 5. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
+            if !isControlsHidden && !cam.isRecordingVideo {
+                modeAndFlipCameraRow
+            }
+
+            // 6. 主快門列 (左下：相片集入口 · 中央：快門 · 右下：LUT 圓鈕)
+            shutterRow
+                .padding(.horizontal, 24)
+                .padding(.bottom, 14)
+        }
+    }
+
+    // MARK: - 1. 精簡寬版頂部規格列 (3 字母 LUT 代號讓寬度極度穩定)
+    private var topMinimalTelemetryRow: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                HStack(spacing: 7) {
+                    if cam.isRecordingVideo {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                        Text("REC \(CameraEngine.formatDuration(cam.recordingSeconds))")
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.red)
+                    } else {
+                        Circle()
+                            .fill(cam.supportsPureBayerRaw || cam.captureMode == .video ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+
+                        Text(topPrimarySpecText)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                    }
+
+                    Text("|")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.3))
+
+                    Button {
+                        fireTickHaptic()
+                        cam.setExposureBias(0.0)
+                    } label: {
+                        Text(String(format: "EV %+.1f", cam.evBias))
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(abs(cam.evBias) > 0.05 ? .yellow : .white.opacity(0.85))
+                    }
+
+                    Text("|")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.3))
+
+                    if let lut = cam.selectedLUT {
+                        Text("\(cam.localizedLUTName(lut, lang: settings.language)) \(Int((cam.lutIntensity * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                            .lineLimit(1)
+                    } else {
+                        Text(settings.tr("原圖", "OFF"))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.7))
+                    }
+
+                    if cam.isAEAFLocked {
+                        Image(systemName: "lock")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.yellow)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                )
+
+                Spacer(minLength: 4)
+
+                Button {
+                    fireTickHaptic()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isControlsHidden.toggle()
+                        if isControlsHidden { showFilterMenu = false }
+                    }
+                } label: {
+                    Image(systemName: isControlsHidden ? "eye.slash" : "eye")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 34, height: 34)
+                        .background(.ultraThinMaterial)
+                        .foregroundColor(isControlsHidden ? .yellow : .white)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                        )
+                }
+
+                if !isControlsHidden {
+                    Button {
+                        fireTickHaptic()
+                        showSettingsSheet = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 14, weight: .medium))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial)
+                            .foregroundColor(.white)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                            )
+                    }
+                }
+            }
+
+            if settings.showLiveLocation && !settings.liveLocationText.isEmpty && !isControlsHidden {
+                HStack(spacing: 4) {
+                    Image(systemName: "location")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(.yellow)
+                    Text(settings.liveLocationText)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+            }
+        }
+    }
+
+    private var topPrimarySpecText: String {
+        if cam.captureMode == .video {
+            return "\(settings.videoResolution.rawValue) \(settings.videoFPS.rawValue)"
+        }
+        return "\(cam.shortSensorSpec) · \(cam.saveFormat.shortTag)"
+    }
+
+    // MARK: - 2. 上方毛玻璃快捷膠囊
+    private var integratedGlassControlCapsule: some View {
+        HStack(spacing: 6) {
+            GlassCapsuleItem(
+                icon: nil,
+                label: cam.isUsingFrontCamera ? settings.tr("前鏡", "Front") : cam.currentLens.label,
+                isHighlighted: cam.currentLens.label != "1x" || cam.isUsingFrontCamera
+            ) {
+                fireTickHaptic()
+                cam.cycleNextRearLens()
+            }
+
+            if cam.captureMode == .photo {
+                GlassCapsuleItem(
+                    icon: nil,
+                    label: cam.aspectRatio.rawValue,
+                    isHighlighted: cam.aspectRatio != .fourThree
+                ) {
+                    fireTickHaptic()
+                    let all = PhotoAspectRatio.allCases
+                    if let idx = all.firstIndex(of: cam.aspectRatio) {
+                        cam.aspectRatio = all[(idx + 1) % all.count]
+                    }
+                }
+
+                GlassCapsuleItem(
+                    icon: nil,
+                    label: cam.saveFormat.shortTag,
+                    isHighlighted: cam.saveFormat != .jpeg
+                ) {
+                    fireTickHaptic()
+                    let all = PhotoSaveFormat.allCases
+                    if let idx = all.firstIndex(of: cam.saveFormat) {
+                        cam.saveFormat = all[(idx + 1) % all.count]
+                    }
+                }
+
+                GlassCapsuleItem(
+                    icon: cam.flashOption.symbolName,
+                    label: cam.flashOption.shortLabel(lang: settings.language),
+                    isHighlighted: cam.flashOption != .off
+                ) {
+                    fireTickHaptic()
+                    let all = FlashOption.allCases
+                    if let idx = all.firstIndex(of: cam.flashOption) {
+                        cam.flashOption = all[(idx + 1) % all.count]
+                    }
+                }
+
+                GlassCapsuleItem(
+                    icon: "timer",
+                    label: cam.selfTimer.shortLabel,
+                    isHighlighted: cam.selfTimer != .off
+                ) {
+                    fireTickHaptic()
+                    let all = SelfTimerOption.allCases
+                    if let idx = all.firstIndex(of: cam.selfTimer) {
+                        cam.selfTimer = all[(idx + 1) % all.count]
+                    }
+                }
+            } else {
+                GlassCapsuleItem(
+                    icon: nil,
+                    label: settings.videoResolution.rawValue,
+                    isHighlighted: settings.videoResolution == .uhd4K
+                ) {
+                    guard !cam.isRecordingVideo else { return }
+                    fireTickHaptic()
+                    let next: VideoResolutionOption = (settings.videoResolution == .uhd4K) ? .fhd1080p : .uhd4K
+                    settings.videoResolution = next
+                    cam.activeVideoResolution = next
+                    cam.reconfigureSessionForActiveMode()
+                }
+
+                GlassCapsuleItem(
+                    icon: nil,
+                    label: "\(settings.videoFPS.rawValue)fps",
+                    isHighlighted: settings.videoFPS != .fps30
+                ) {
+                    guard !cam.isRecordingVideo else { return }
+                    fireTickHaptic()
+                    let all = VideoFPSOption.allCases
+                    if let idx = all.firstIndex(of: settings.videoFPS) {
+                        let next = all[(idx + 1) % all.count]
+                        settings.videoFPS = next
+                        cam.activeVideoFPS = next
+                        cam.reconfigureSessionForActiveMode()
+                    }
+                }
+
+                GlassCapsuleItem(
+                    icon: settings.recordAudio ? "mic" : "mic.slash",
+                    label: nil,
+                    isHighlighted: settings.recordAudio
+                ) {
+                    guard !cam.isRecordingVideo else { return }
+                    fireTickHaptic()
+                    settings.recordAudio.toggle()
+                    cam.activeRecordAudio = settings.recordAudio
+                    cam.reconfigureSessionForActiveMode()
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+    }
+
+    // MARK: - 3. 最左邊新增自訂風格按鈕 + 無限循環漸層切換 LUT 捲軸
+    private var infiniteGradientLUTDialCard: some View {
+        let ring = circularLUTRing
+        let count = max(1, ring.count)
+        let centerIdx = currentRingIndex
+        let itemStep: CGFloat = 58.0
+
+        return VStack(spacing: 8) {
+            // 標題與自訂風格管理小列
+            HStack(spacing: 6) {
+                if let sel = cam.selectedLUT {
+                    Text(sel.subtitle ?? sel.name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.yellow)
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.3))
+                    Text(settings.tr("左右滑選 · 長按上下調強度", "Swipe L/R · Hold U/D strength"))
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.65))
+                } else {
+                    Text(settings.tr("左右無限滑動選取 LUT（自訂風格位於原圖左方，上限 3 組）", "Infinite dial · Custom styles sit left of OFF (max 3)"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+
+                Spacer(minLength: 2)
+
+                // 若目前選中自訂風格或外部 .cube，提供改名與移除按鈕
+                if let sel = cam.selectedLUT, sel.isRemovable {
+                    if sel.sourceKind == .customStyle {
+                        Button {
+                            renamingStyleTarget = sel
+                            styleNameDraft = sel.name
+                            showStyleNamingAlert = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .symbolRenderingMode(.monochrome)
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(5)
+                                .background(Color.white.opacity(0.12))
+                                .foregroundColor(.yellow)
+                                .clipShape(Circle())
+                        }
+                    }
+
+                    Button {
+                        cam.removeLUT(sel, lang: settings.language)
+                    } label: {
+                        Image(systemName: "trash")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(5)
+                            .background(Color.white.opacity(0.12))
+                            .foregroundColor(.red.opacity(0.9))
+                            .clipShape(Circle())
+                    }
+                }
+
+                Button {
+                    showCubeFileImporter = true
+                } label: {
+                    Text(".cube")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.12))
+                        .foregroundColor(.white.opacity(0.85))
+                        .clipShape(Capsule())
+                }
+            }
+
+            // 下排：[最左邊 + 新增自訂風格按鈕 (x/3)] + [無限循環漸層切換捲軸]
+            HStack(spacing: 8) {
+                leftAddCustomStyleButton
+
+                // 無限循環漸層捲軸主體
+                GeometryReader { dialGeo in
+                    let midX = dialGeo.size.width / 2.0
+                    let midY = dialGeo.size.height / 2.0
+
+                    ZStack {
+                        // 中心選定錨點漸層光暈底框
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.yellow.opacity(0.32),
+                                        Color.orange.opacity(0.18)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 54, height: 38)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.yellow.opacity(0.65), lineWidth: 1.0)
+                            )
+                            .position(x: midX, y: midY)
+
+                        // 繪製中心左右各 -3...+3 個環狀循環槽位（首尾無縫相接）
+                        ForEach(-3...3, id: \.self) { rel in
+                            let wrappedIdx = ((centerIdx + rel) % count + count) % count
+                            let entry = ring[wrappedIdx]
+                            let xPos = midX + CGFloat(rel) * itemStep + wheelDragOffsetX
+                            let normDist = min(3.2, abs(CGFloat(rel) + wheelDragOffsetX / itemStep))
+                            let itemScale = max(0.76, 1.06 - normDist * 0.11)
+                            let itemOpacity = max(0.16, 1.0 - normDist * 0.27)
+                            let isCenter = (normDist < 0.45)
+
+                            dialEntryLabel(entry: entry, isCenter: isCenter)
+                                .scaleEffect(itemScale)
+                                .opacity(itemOpacity)
+                                .position(x: xPos, y: midY)
+                                .onTapGesture {
+                                    guard rel != 0 else { return }
+                                    fireTickHaptic()
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                        cam.selectedLUT = entry
+                                        wheelDragOffsetX = 0
+                                    }
+                                }
+                        }
+                    }
+                    .frame(width: dialGeo.size.width, height: dialGeo.size.height)
+                    .contentShape(Rectangle())
+                    // 左右邊緣漸層遮罩，營造絲滑漸層淡入淡出轉盤視覺感
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black, location: 0.16),
+                                .init(color: .black, location: 0.84),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    // 水平滑動：無限循環切換 LUT
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { val in
+                                guard !isScrubbingLUTIntensity else { return }
+                                var dx = val.translation.width
+                                var idx = centerIdx
+                                while dx <= -itemStep * 0.65 {
+                                    idx = (idx + 1) % count
+                                    dx += itemStep
+                                    cam.selectedLUT = ring[idx]
+                                    fireTickHaptic()
+                                }
+                                while dx >= itemStep * 0.65 {
+                                    idx = (idx - 1 + count) % count
+                                    dx -= itemStep
+                                    cam.selectedLUT = ring[idx]
+                                    fireTickHaptic()
+                                }
+                                wheelDragOffsetX = dx * 0.55
+                            }
+                            .onEnded { _ in
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+                                    wheelDragOffsetX = 0
+                                }
+                            }
+                    )
+                    // 長按中心選定項目後上下滑動：直接微調 0~100% 濾鏡強度
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.22)
+                            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                            .onChanged { state in
+                                guard cam.selectedLUT != nil else { return }
+                                switch state {
+                                case .second(true, nil):
+                                    if !isScrubbingLUTIntensity {
+                                        isScrubbingLUTIntensity = true
+                                        lutDragAnchor = cam.lutIntensity
+                                        wheelDragOffsetX = 0
+                                        fireImpactHaptic()
+                                    }
+                                case .second(true, let drag?):
+                                    if !isScrubbingLUTIntensity {
+                                        isScrubbingLUTIntensity = true
+                                        lutDragAnchor = cam.lutIntensity
+                                    }
+                                    let delta = Float(-drag.translation.height / 145.0)
+                                    cam.lutIntensity = max(0.0, min(1.0, (lutDragAnchor ?? 1.0) + delta))
+                                default:
+                                    break
+                                }
+                            }
+                            .onEnded { _ in
+                                isScrubbingLUTIntensity = false
+                                lutDragAnchor = nil
+                            }
+                    )
+                }
+                .frame(height: 44)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+        )
+        .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+    }
+
+    @ViewBuilder
+    private var leftAddCustomStyleButton: some View {
+        let count = cam.customStyleCount
+        if count < LUTManager.maxCustomStyleCount {
+            PhotosPicker(selection: $newStylePhotoItem, matching: .images) {
+                VStack(spacing: 1) {
+                    Image(systemName: "plus")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 12, weight: .bold))
+                    Text("\(count)/3")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                }
+                .frame(width: 40, height: 38)
+                .background(Color.white.opacity(0.12))
+                .foregroundColor(.yellow)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(Color.yellow.opacity(0.35), lineWidth: 0.7)
+                )
+            }
+        } else {
+            Button {
+                fireTickHaptic()
+                cam.showToast(settings.tr("最多儲存 3 組自訂風格（可先移除舊風格）", "Max 3 custom styles reached"))
+            } label: {
+                VStack(spacing: 1) {
+                    Image(systemName: "plus")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 12, weight: .bold))
+                    Text("3/3")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                }
+                .frame(width: 40, height: 38)
+                .background(Color.white.opacity(0.06))
+                .foregroundColor(.white.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+    }
+
+    private func dialEntryLabel(entry: LUTItem?, isCenter: Bool) -> some View {
+        let code = entry.map { cam.localizedLUTName($0, lang: settings.language) } ?? settings.tr("原圖", "OFF")
+        let isCustom = (entry?.sourceKind == .customStyle)
+
+        return VStack(spacing: 1) {
+            Text(code)
+                .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                .foregroundColor(isCenter ? .yellow : (isCustom ? .yellow.opacity(0.85) : .white))
+                .lineLimit(1)
+
+            if isCenter, entry != nil {
+                Text("\(Int((cam.lutIntensity * 100).rounded()))%")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.85))
+            } else if isCustom {
+                Circle()
+                    .fill(Color.yellow)
+                    .frame(width: 3.5, height: 3.5)
+            }
+        }
+        .frame(width: 52, height: 36)
+    }
+
+    // MARK: - 4. 五大光學參數毛玻璃列
+    private var proOpticalGlassStrip: some View {
+        HStack(spacing: 4) {
+            opticalScrubCell(
+                param: .aperture,
+                value: String(format: "f/%.2g", cam.currentAperture),
+                isManual: false,
+                isEnabled: cam.isVariableApertureSupported
+            )
+            opticalScrubCell(
+                param: .shutter,
+                value: CameraEngine.formatShutter(cam.shutterSeconds),
+                isManual: cam.isManualExposure,
+                isEnabled: true
+            )
+            opticalScrubCell(
+                param: .iso,
+                value: "\(Int(cam.isoValue.rounded()))",
+                isManual: cam.isManualExposure,
+                isEnabled: true
+            )
+            opticalScrubCell(
+                param: .whiteBalance,
+                value: "\(Int(cam.wbKelvin.rounded()))K",
+                isManual: cam.isManualWB,
+                isEnabled: true
+            )
+            opticalScrubCell(
+                param: .focus,
+                value: cam.isManualFocus ? String(format: "%.2f", cam.focusLensPosition) : "AF",
+                isManual: cam.isManualFocus,
+                isEnabled: true
+            )
+        }
+        .padding(5)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.2), lineWidth: 0.6)
+        )
+    }
+
+    private func opticalScrubCell(
+        param: ManualParameter,
+        value: String,
+        isManual: Bool,
+        isEnabled: Bool
+    ) -> some View {
+        let isScrubbing = (scrubbingManualParam == param)
+        return VStack(spacing: 2) {
+            HStack(spacing: 2) {
+                Text(param.title(lang: settings.language))
+                    .font(.system(size: 9, weight: .medium))
+                if isManual {
+                    Text("M")
+                        .font(.system(size: 7, weight: .heavy))
+                        .padding(.horizontal, 2.5)
+                        .background(isScrubbing ? Color.black.opacity(0.2) : Color.yellow.opacity(0.28))
+                        .foregroundColor(isScrubbing ? .black : .yellow)
+                        .clipShape(RoundedRectangle(cornerRadius: 2.5))
+                }
+            }
+            .foregroundColor(isScrubbing ? .black.opacity(0.8) : .white.opacity(isEnabled ? 0.65 : 0.32))
+
+            Text(value)
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundColor(
+                    isScrubbing
+                        ? .black
+                        : (isEnabled ? (isManual ? .yellow : .white) : .white.opacity(0.32))
+                )
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(
+            isScrubbing
+                ? Color.yellow
+                : (isManual ? Color.yellow.opacity(0.12) : Color.clear)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .contentShape(Rectangle())
+        .allowsHitTesting(isEnabled)
+        .onTapGesture {
+            guard isEnabled else { return }
+            fireTickHaptic()
+            resetParameterToAuto(param)
+        }
+        .gesture(
+            LongPressGesture(minimumDuration: 0.18)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                .onChanged { state in
+                    guard isEnabled else { return }
+                    switch state {
+                    case .second(true, nil):
+                        if scrubbingManualParam != param {
+                            beginManualScrub(for: param)
+                        }
+                    case .second(true, let drag?):
+                        if scrubbingManualParam != param {
+                            beginManualScrub(for: param)
+                        }
+                        applyManualScrubDelta(param: param, translationY: drag.translation.height)
+                    default:
+                        break
+                    }
+                }
+                .onEnded { _ in
+                    scrubbingManualParam = nil
+                    manualDragAnchor = nil
+                }
+        )
+    }
+
+    private func beginManualScrub(for param: ManualParameter) {
+        scrubbingManualParam = param
+        fireImpactHaptic()
+        switch param {
+        case .aperture: manualDragAnchor = Double(cam.currentAperture)
+        case .shutter: manualDragAnchor = log2(max(1e-5, cam.shutterSeconds))
+        case .iso: manualDragAnchor = log2(max(1.0, Double(cam.isoValue)))
+        case .whiteBalance: manualDragAnchor = Double(cam.wbKelvin)
+        case .focus: manualDragAnchor = Double(cam.focusLensPosition)
+        }
+    }
+
+    private func applyManualScrubDelta(param: ManualParameter, translationY: CGFloat) {
+        let delta = -Double(translationY)
+        let anchor = manualDragAnchor ?? 0
+        switch param {
+        case .aperture:
+            guard cam.isVariableApertureSupported else { return }
+            let next = Float(anchor + delta / 95.0)
+            cam.currentAperture = (max(1.4, min(4.0, next)) * 100).rounded() / 100
+        case .shutter:
+            cam.setManualShutter(pow(2.0, anchor + delta / 40.0))
+        case .iso:
+            cam.setManualISO(Float(pow(2.0, anchor + delta / 50.0)))
+        case .whiteBalance:
+            cam.setManualWhiteBalance(kelvin: Float(anchor + delta * 20.0))
+        case .focus:
+            cam.setManualFocusPosition(Float(anchor + delta / 190.0))
+        }
+    }
+
+    private func resetParameterToAuto(_ param: ManualParameter) {
+        switch param {
+        case .aperture: break
+        case .shutter, .iso:
+            cam.resetAutoExposure()
+            cam.showToast(settings.tr("快門 / ISO AUTO", "Exposure AUTO"))
+        case .whiteBalance:
+            cam.resetAutoWhiteBalance()
+            cam.showToast(settings.tr("白平衡 AUTO", "WB AUTO"))
+        case .focus:
+            cam.resetAutoFocus()
+            cam.showToast(settings.tr("自動對焦 AF", "Auto Focus"))
+        }
+    }
+
+    // MARK: - 5. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
+    private var modeAndFlipCameraRow: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(CameraCaptureMode.allCases) { mode in
+                    let selected = (cam.captureMode == mode)
+                    Button {
+                        fireTickHaptic()
+                        syncSettingsToEngine()
+                        cam.setCaptureMode(mode, lang: settings.language)
+                    } label: {
+                        Text(mode.title(lang: settings.language))
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(selected ? (mode == .video ? Color.red : Color.yellow) : Color.clear)
+                            .foregroundColor(selected ? (mode == .video ? .white : .black) : .white.opacity(0.75))
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+            .padding(3)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+            )
+
+            Button {
+                fireTickHaptic()
+                cam.toggleFrontBackCamera()
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 32, height: 32)
+                    .background(.ultraThinMaterial)
+                    .foregroundColor(cam.isUsingFrontCamera ? .yellow : .white)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                    )
+            }
+            .disabled(!cam.hasFrontCamera)
+            .opacity(cam.hasFrontCamera ? 1.0 : 0.35)
+        }
+    }
+
+    // MARK: - 6. 主快門列 (左下單一相片集按鈕 · 中央快門 · 右下 LUT 圓鈕)
+    private var shutterRow: some View {
+        HStack {
+            // 左下角：單一「相片集」入口（點擊檢視已拍相片集、授權加入相簿照片，點選目標相片後瀏覽資訊並進入編輯！）
+            Button {
+                fireTickHaptic()
+                showGallerySheet = true
+            } label: {
+                if let latest = cam.lastCapturedPhoto {
+                    ZStack(alignment: .bottom) {
+                        Image(uiImage: latest.previewImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 46, height: 46)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.white.opacity(0.45), lineWidth: 1)
+                            )
+
+                        Text(latest.formatLabel)
+                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.black.opacity(0.78))
+                            .foregroundColor(.yellow)
+                            .clipShape(Capsule())
+                            .padding(.bottom, 2)
+                    }
+                } else {
+                    Image(systemName: "photo.on.rectangle")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 46, height: 46)
+                        .background(.ultraThinMaterial)
+                        .foregroundColor(.white)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                        )
+                }
+            }
+            .disabled(cam.isRecordingVideo)
+            .opacity(cam.isRecordingVideo ? 0.35 : 1.0)
+            .frame(width: 72, alignment: .leading)
+
+            Spacer()
+
+            // 中央快門 / 錄影按鈕
+            Button {
+                fireImpactHaptic()
+                syncSettingsToEngine()
+                cam.triggerPrimaryAction(lang: settings.language)
+            } label: {
+                ZStack {
+                    Circle()
+                        .strokeBorder(shutterRingColor, lineWidth: 4)
+                        .frame(width: 74, height: 74)
+
+                    if cam.captureMode == .video {
+                        if cam.isRecordingVideo {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.red)
+                                .frame(width: 28, height: 28)
+                        } else {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 58, height: 58)
+                        }
+                    } else if cam.countdownRemaining > 0 {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.red)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Circle()
+                            .fill(cam.isCapturing ? Color.gray : Color.white.opacity(0.92))
+                            .frame(width: 60, height: 60)
+                    }
+                }
+            }
+            .disabled(cam.isCapturing)
+
+            Spacer()
+
+            // 右下角：LUT 按鈕
+            bottomRightLUTButton
+                .frame(width: 72, alignment: .trailing)
+        }
+    }
+
+    private var bottomRightLUTButton: some View {
+        let hasLUT = (cam.selectedLUT != nil)
+        let isActive = hasLUT || showFilterMenu
+
+        return VStack(spacing: 1) {
+            Image(systemName: "camera.filters")
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 14, weight: .medium))
+            Text(hasLUT ? cam.localizedLUTName(cam.selectedLUT, lang: settings.language) : "LUT")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .lineLimit(1)
+        }
+        .frame(width: 46, height: 46)
+        .background {
+            if isScrubbingLUTIntensity {
+                Circle().fill(Color.yellow)
+            } else if isActive {
+                Circle().fill(.ultraThinMaterial).overlay(Circle().fill(Color.yellow.opacity(0.22)))
+            } else {
+                Circle().fill(.ultraThinMaterial)
+            }
+        }
+        .foregroundColor(isScrubbingLUTIntensity ? .black : (isActive ? .yellow : .white))
+        .clipShape(Circle())
+        .overlay(
+            Circle().stroke(isActive ? Color.yellow.opacity(0.5) : Color.white.opacity(0.18), lineWidth: 0.7)
+        )
+        .contentShape(Circle())
+        .onTapGesture {
+            fireTickHaptic()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if isControlsHidden { isControlsHidden = false }
+                showFilterMenu.toggle()
+            }
+        }
+        .gesture(
+            LongPressGesture(minimumDuration: 0.18)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                .onChanged { value in
+                    guard cam.selectedLUT != nil else { return }
+                    switch value {
+                    case .second(true, nil):
+                        if !isScrubbingLUTIntensity {
+                            isScrubbingLUTIntensity = true
+                            lutDragAnchor = cam.lutIntensity
+                            fireImpactHaptic()
+                        }
+                    case .second(true, let drag?):
+                        if !isScrubbingLUTIntensity {
+                            isScrubbingLUTIntensity = true
+                            lutDragAnchor = cam.lutIntensity
+                        }
+                        let delta = Float(-drag.translation.height / 145.0)
+                        cam.lutIntensity = max(0.0, min(1.0, (lutDragAnchor ?? 1.0) + delta))
+                    default:
+                        break
+                    }
+                }
+                .onEnded { _ in
+                    isScrubbingLUTIntensity = false
+                    lutDragAnchor = nil
+                }
+        )
+    }
+
+    private var shutterRingColor: Color {
+        if cam.captureMode == .video { return .white }
+        return cam.saveFormat == .jpeg ? .white : .yellow
+    }
+
+    // MARK: - 座標輔助
+    private func calculateActiveCropRect(in container: CGSize, portraitRatio: CGFloat) -> CGRect {
+        guard container.width > 0, container.height > 0 else { return .zero }
+        let containerRatio = container.width / container.height
+        let width: CGFloat
+        let height: CGFloat
+        if containerRatio > portraitRatio {
+            height = container.height
+            width = height * portraitRatio
+        } else {
+            width = container.width
+            height = width / portraitRatio
+        }
+        return CGRect(
+            x: (container.width - width) / 2.0,
+            y: (container.height - height) / 2.0,
+            width: width,
+            height: height
+        )
+    }
+
+    private func handleTapToFocus(at location: CGPoint, in cropFrame: CGRect, lock: Bool = false) {
+        guard cropFrame.width > 0, cropFrame.height > 0 else { return }
+        let normX = (location.x - cropFrame.minX) / cropFrame.width
+        let normY = (location.y - cropFrame.minY) / cropFrame.height
+        cam.focus(at: CGPoint(x: normX, y: normY), lockAEAF: lock)
+
+        focusPoint = location
         withAnimation(.easeOut(duration: 0.15)) {
             showFocusBox = true
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            withAnimation(.easeOut(duration: 0.25)) {
-                showFocusBox = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + (lock ? 2.2 : 1.2)) {
+            if !isDraggingViewfinderEV {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showFocusBox = false
+                }
+            }
+        }
+    }
+
+    private func formattedManualValue(for param: ManualParameter) -> String {
+        switch param {
+        case .aperture: return String(format: "f/%.2f", cam.currentAperture)
+        case .shutter: return CameraEngine.formatShutter(cam.shutterSeconds)
+        case .iso: return "ISO \(Int(cam.isoValue.rounded()))"
+        case .whiteBalance: return "\(Int(cam.wbKelvin.rounded()))K"
+        case .focus: return String(format: "MF %.2f", cam.focusLensPosition)
+        }
+    }
+}
+
+// MARK: - 子元件
+private struct GlassCapsuleItem: View {
+    let icon: String?
+    let label: String?
+    let isHighlighted: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if let icon {
+                    Image(systemName: icon)
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                if let label {
+                    Text(label)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(isHighlighted ? Color.yellow.opacity(0.24) : Color.clear)
+            .foregroundColor(isHighlighted ? .yellow : .white)
+            .clipShape(Capsule())
+        }
+    }
+}
+
+private struct FocusSunReticle: View {
+    let evBias: Float
+    let isLocked: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .stroke(Color.yellow, lineWidth: isLocked ? 2.2 : 1.5)
+                .frame(width: 72, height: 72)
+                .overlay(
+                    Group {
+                        if isLocked {
+                            Image(systemName: "lock")
+                                .symbolRenderingMode(.monochrome)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.yellow)
+                                .padding(4)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        }
+                    }
+                )
+
+            ZStack {
+                Capsule()
+                    .fill(Color.yellow.opacity(0.35))
+                    .frame(width: 2, height: 72)
+
+                Image(systemName: "sun.max")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.yellow)
+                    .padding(3)
+                    .background(Color.black.opacity(0.45))
+                    .clipShape(Circle())
+                    .offset(y: CGFloat(-evBias / 2.0) * 30.0)
             }
         }
     }
 }
 
-private struct LUTChip: View {
-    let title: String
-    let isSelected: Bool
-    let action: () -> Void
+private struct GridOverlayShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let w = rect.width
+        let h = rect.height
+        for i in 1...2 {
+            let x = w * CGFloat(i) / 3.0
+            p.move(to: CGPoint(x: x, y: 0))
+            p.addLine(to: CGPoint(x: x, y: h))
 
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.bold())
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(isSelected ? Color.white : Color.black.opacity(0.55))
-                .foregroundColor(isSelected ? .black : .white)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().stroke(Color.white.opacity(isSelected ? 0 : 0.25), lineWidth: 1)
-                )
+            let y = h * CGFloat(i) / 3.0
+            p.move(to: CGPoint(x: 0, y: y))
+            p.addLine(to: CGPoint(x: w, y: y))
         }
+        return p
     }
 }

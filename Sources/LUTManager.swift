@@ -1,61 +1,698 @@
 import Foundation
 import CoreImage
+import UIKit
+
+enum LUTSourceKind: String, Sendable, Hashable {
+    case builtIn
+    case systemFilter
+    case customStyle
+    case cubeFile
+}
+
+/// 內建 Apple CoreImage 系統相片濾鏡（統一賦予 3 個英文字母帥氣代號）
+enum SystemPhotoFilterPreset: String, CaseIterable, Identifiable, Sendable {
+    case chrome = "CIPhotoEffectChrome"
+    case fade = "CIPhotoEffectFade"
+    case instant = "CIPhotoEffectInstant"
+    case process = "CIPhotoEffectProcess"
+    case transfer = "CIPhotoEffectTransfer"
+    case noir = "CIPhotoEffectNoir"
+    case tonal = "CIPhotoEffectTonal"
+
+    var id: String { rawValue }
+
+    var codeName: String {
+        switch self {
+        case .chrome: return "CHR"
+        case .fade: return "FDE"
+        case .instant: return "INS"
+        case .process: return "PRC"
+        case .transfer: return "TRF"
+        case .noir: return "NOR"
+        case .tonal: return "TNL"
+        }
+    }
+
+    func subtitle(lang: AppLanguage) -> String {
+        switch self {
+        case .chrome: return lang == .zhHant ? "正片" : "Chrome"
+        case .fade: return lang == .zhHant ? "褪色" : "Fade"
+        case .instant: return lang == .zhHant ? "拍立得" : "Instant"
+        case .process: return lang == .zhHant ? "冷調" : "Process"
+        case .transfer: return lang == .zhHant ? "暖調" : "Transfer"
+        case .noir: return lang == .zhHant ? "濃黑" : "Noir"
+        case .tonal: return lang == .zhHant ? "灰階" : "Tonal"
+        }
+    }
+}
+
+struct CustomStyleMeta: Codable, Hashable, Sendable {
+    let filename: String
+    var name: String
+    let createdAt: Date
+}
 
 struct LUTItem: Identifiable, Hashable, Sendable {
     let id: String
-    let name: String
+    var name: String
+    let subtitle: String?
     let dimension: Int
     let cubeData: Data
+    let sourceKind: LUTSourceKind
+    let fileURL: URL?
 
-    func makeFilter() -> CIFilter? {
-        CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
+    var isRemovable: Bool {
+        sourceKind == .customStyle || sourceKind == .cubeFile
+    }
+
+    func makeFilter(intensity: Float = 1.0) -> CIFilter? {
+        let clamped = max(0.0, min(1.0, intensity))
+        guard clamped > 0.005 else { return nil }
+
+        let activeData: Data
+        if clamped >= 0.995 {
+            activeData = cubeData
+        } else {
+            activeData = Self.blendWithIdentity(cubeData: cubeData, dimension: dimension, intensity: clamped)
+        }
+
+        return CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
             "inputCubeDimension": dimension,
-            "inputCubeData": cubeData,
-            "inputColorSpace": CGColorSpaceCreateDeviceRGB()
+            "inputCubeData": activeData,
+            "inputColorSpace": CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         ])
+    }
+
+    private static func blendWithIdentity(cubeData: Data, dimension: Int, intensity: Float) -> Data {
+        let totalFloats = dimension * dimension * dimension * 4
+        var result = [Float](repeating: 1.0, count: totalFloats)
+        let denom = Float(max(1, dimension - 1))
+
+        cubeData.withUnsafeBytes { rawBuf in
+            guard let src = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
+            var idx = 0
+            for b in 0..<dimension {
+                let idB = Float(b) / denom
+                for g in 0..<dimension {
+                    let idG = Float(g) / denom
+                    for r in 0..<dimension {
+                        let idR = Float(r) / denom
+                        result[idx]     = idR + (src[idx]     - idR) * intensity
+                        result[idx + 1] = idG + (src[idx + 1] - idG) * intensity
+                        result[idx + 2] = idB + (src[idx + 2] - idB) * intensity
+                        result[idx + 3] = 1.0
+                        idx += 4
+                    }
+                }
+            }
+        }
+        return result.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 }
 
 enum LUTManager {
-    /// 自動掃描 App Bundle 內所有 .cube 檔案並預先解析為記憶體資料
-    static func loadAllBundleLUTs() -> [LUTItem] {
-        guard let urls = Bundle.main.urls(forResourcesWithExtension: "cube", subdirectory: nil) else {
-            return []
+    static let maxCustomStyleCount = 3
+    private static let maxAllowedCubeFileBytes = 12 * 1024 * 1024
+    private static let maxAllowedCubeDimension = 65
+    private static let customMetaDefaultsKey = "zsc_custom_styles_meta_v2"
+
+    private static var userLUTDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("UserLUTs", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            )
         }
-        return urls
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            .compactMap { parseCubeFile(at: $0) }
+        return dir
     }
 
-    static func parseCubeFile(at url: URL) -> LUTItem? {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+    static func loadCustomStyleMetas() -> [CustomStyleMeta] {
+        guard let data = UserDefaults.standard.data(forKey: customMetaDefaultsKey),
+              let decoded = try? JSONDecoder().decode([CustomStyleMeta].self, from: data) else {
+            return []
+        }
+        return decoded.filter {
+            FileManager.default.fileExists(atPath: userLUTDirectory.appendingPathComponent($0.filename).path)
+        }
+    }
+
+    private static func saveCustomStyleMetas(_ metas: [CustomStyleMeta]) {
+        if let data = try? JSONEncoder().encode(metas) {
+            UserDefaults.standard.set(data, forKey: customMetaDefaultsKey)
+        }
+    }
+
+    static func customStyleCount() -> Int {
+        loadCustomStyleMetas().count
+    }
+
+    static func purgeStaleTemporaryMediaFiles() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in urls where url.lastPathComponent.hasPrefix("ZSC_VID_") {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// 載入無限循環捲軸順序：
+    /// [內建 3 字母底片 (NEG/GLD/AIR/MNO) -> 系統 3 字母濾鏡 (CHR...TNL) -> 外部 .cube -> 自訂風格 (排在環尾端，因此在環狀捲軸上剛好緊貼在 index 0「原圖」的左方！)]
+    static func loadAllLUTs(lang: AppLanguage = .zhHant) -> [LUTItem] {
+        var items: [LUTItem] = []
+
+        // 1. 內建 4 組零銳化底片預設 (3 字母代號：NEG / GLD / AIR / MNO)
+        items.append(contentsOf: buildFilmPresetLUTs(lang: lang))
+
+        // 2. 系統 CoreImage 經典濾鏡 (3 字母代號：CHR / FDE / INS / PRC / TRF / NOR / TNL)
+        items.append(contentsOf: buildSystemPhotoFilterLUTs(lang: lang))
+
+        // 3. Bundle 內建 .cube
+        if let bundleURLs = Bundle.main.urls(forResourcesWithExtension: "cube", subdirectory: nil) {
+            let bundled = bundleURLs
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                .compactMap { parseCubeFile(at: $0, sourceKind: .builtIn) }
+            items.append(contentsOf: bundled)
+        }
+
+        let metas = loadCustomStyleMetas()
+        let customFilenames = Set(metas.map(\.filename))
+
+        // 4. 外部匯入的 .cube 檔案
+        if let userURLs = try? FileManager.default.contentsOfDirectory(
+            at: userLUTDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            let extra = userURLs
+                .filter {
+                    $0.pathExtension.lowercased() == "cube" &&
+                    !customFilenames.contains($0.lastPathComponent)
+                }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                .compactMap { parseCubeFile(at: $0, sourceKind: .cubeFile) }
+            items.append(contentsOf: extra)
+        }
+
+        // 5. 自訂風格（最多 3 組）：置於環狀陣列末端，使最新增加的自訂風格直接出現在「原圖」正左方 (-1, -2, -3)
+        let customItems: [LUTItem] = metas.compactMap { meta in
+            let url = userLUTDirectory.appendingPathComponent(meta.filename)
+            return parseCubeFile(
+                at: url,
+                sourceKind: .customStyle,
+                overrideDisplayName: meta.name,
+                subtitle: lang == .zhHant ? "自訂" : "Custom"
+            )
+        }
+        items.append(contentsOf: customItems)
+
+        return items
+    }
+
+    /// 新增參考照片自訂風格（上限 3 組；新增後自動排在原圖正左方）
+    static func addCustomStyleFromPhoto(
+        _ image: UIImage,
+        customName: String?,
+        lang: AppLanguage
+    ) throws -> LUTItem {
+        var metas = loadCustomStyleMetas()
+        guard metas.count < maxCustomStyleCount else {
+            throw NSError(domain: "LUTManager", code: -20, userInfo: [
+                NSLocalizedDescriptionKey: lang == .zhHant
+                    ? "自訂風格最多儲存 3 組（長按現有自訂風格可刪除或重新命名）"
+                    : "Maximum 3 custom styles reached (manage existing styles first)"
+            ])
+        }
+
+        guard let cgImage = image.cgImage else {
+            throw NSError(domain: "LUTManager", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: lang == .zhHant ? "無法讀取照片像素" : "Cannot read photo pixels"
+            ])
+        }
+
+        let cubeContent = try generateOklabCubeString(from: cgImage)
+        let filename = "custom_\(Int(Date().timeIntervalSince1970 * 1000)).cube"
+        let destURL = userLUTDirectory.appendingPathComponent(filename)
+
+        guard let utf8Data = cubeContent.data(using: .utf8) else {
+            throw NSError(domain: "LUTManager", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "編碼風格檔失敗"
+            ])
+        }
+        try utf8Data.write(to: destURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+
+        let nextNumber = metas.count + 1
+        let fallbackCode = "C0\(nextNumber)"
+        let trimmed = (customName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = trimmed.isEmpty ? fallbackCode : String(trimmed.prefix(10))
+
+        // 附加至末端，使環狀索引 -1（原圖正左方）永遠是最新加入的風格！
+        metas.append(CustomStyleMeta(filename: filename, name: displayTitle, createdAt: Date()))
+        saveCustomStyleMetas(metas)
+
+        guard let item = parseCubeFile(
+            at: destURL,
+            sourceKind: .customStyle,
+            overrideDisplayName: displayTitle,
+            subtitle: lang == .zhHant ? "自訂" : "Custom"
+        ) else {
+            throw NSError(domain: "LUTManager", code: -5, userInfo: [
+                NSLocalizedDescriptionKey: "建立自訂風格失敗"
+            ])
+        }
+        return item
+    }
+
+    static func renameCustomStyle(_ item: LUTItem, newName: String) {
+        guard item.sourceKind == .customStyle, let fname = item.fileURL?.lastPathComponent else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var metas = loadCustomStyleMetas()
+        if let idx = metas.firstIndex(where: { $0.filename == fname }) {
+            metas[idx].name = String(trimmed.prefix(10))
+            saveCustomStyleMetas(metas)
+        }
+    }
+
+    static func importCubeFile(from sourceURL: URL) throws -> LUTItem {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let resourceValues = try? sourceURL.resourceValues(forKeys: [.fileSizeKey])
+        if let fileSize = resourceValues?.fileSize, fileSize > maxAllowedCubeFileBytes {
+            throw NSError(domain: "LUTManager", code: -10, userInfo: [
+                NSLocalizedDescriptionKey: ".cube 檔案超過 12MB 安全上限"
+            ])
+        }
+
+        let rawData = try Data(contentsOf: sourceURL)
+        guard rawData.count <= maxAllowedCubeFileBytes else {
+            throw NSError(domain: "LUTManager", code: -10, userInfo: [
+                NSLocalizedDescriptionKey: ".cube 檔案超過安全大小上限"
+            ])
+        }
+
+        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+        let shortCode = String(sanitizeFilename(baseName.isEmpty ? "CUB" : baseName).prefix(8))
+        let destURL = uniqueDestinationURL(prefix: "", name: shortCode)
+
+        try rawData.write(to: destURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+
+        guard let item = parseCubeFile(at: destURL, sourceKind: .cubeFile) else {
+            try? FileManager.default.removeItem(at: destURL)
+            throw NSError(domain: "LUTManager", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "無效的 .cube 檔案格式"
+            ])
+        }
+        return item
+    }
+
+    static func deleteUserLUT(_ item: LUTItem) {
+        guard item.isRemovable, let url = item.fileURL else { return }
+        let fname = url.lastPathComponent
+        try? FileManager.default.removeItem(at: url)
+
+        if item.sourceKind == .customStyle {
+            var metas = loadCustomStyleMetas()
+            metas.removeAll { $0.filename == fname }
+            saveCustomStyleMetas(metas)
+        }
+    }
+
+    private static func generateOklabCubeString(from cgImage: CGImage) throws -> String {
+        let sampleSize = 96
+        var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleSize,
+            height: sampleSize,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSize * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw NSError(domain: "LUTManager", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "色彩分析初始化失敗"
+            ])
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+
+        var sumL: Float = 0, sumL2: Float = 0, sumC: Float = 0
+        var shadowA: Float = 0, shadowB: Float = 0, shadowCount: Float = 0
+        var midA: Float = 0, midB: Float = 0, midCount: Float = 0
+        var highA: Float = 0, highB: Float = 0, highCount: Float = 0
+
+        let count = sampleSize * sampleSize
+        for i in 0..<count {
+            let r = Float(pixels[i * 4]) / 255.0
+            let g = Float(pixels[i * 4 + 1]) / 255.0
+            let b = Float(pixels[i * 4 + 2]) / 255.0
+            let lab = rgbToOklab(r: r, g: g, b: b)
+
+            sumL += lab.L
+            sumL2 += lab.L * lab.L
+            sumC += sqrtf(lab.a * lab.a + lab.b * lab.b)
+
+            if lab.L < 0.42 {
+                shadowA += lab.a; shadowB += lab.b; shadowCount += 1
+            } else if lab.L < 0.72 {
+                midA += lab.a; midB += lab.b; midCount += 1
+            } else {
+                highA += lab.a; highB += lab.b; highCount += 1
+            }
+        }
+
+        let n = Float(count)
+        let meanL = sumL / n
+        let stdL = sqrtf(max(0.001, sumL2 / n - meanL * meanL))
+        let meanChroma = sumC / n
+
+        let sShiftA = clamp((shadowCount > 10 ? shadowA / shadowCount : 0) * 0.55, -0.045, 0.045)
+        let sShiftB = clamp((shadowCount > 10 ? shadowB / shadowCount : 0) * 0.55, -0.045, 0.045)
+        let mShiftA = clamp((midCount > 10 ? midA / midCount : 0) * 0.45, -0.038, 0.038)
+        let mShiftB = clamp((midCount > 10 ? midB / midCount : 0) * 0.45, -0.038, 0.038)
+        let hShiftA = clamp((highCount > 10 ? highA / highCount : 0) * 0.55, -0.045, 0.045)
+        let hShiftB = clamp((highCount > 10 ? highB / highCount : 0) * 0.55, -0.045, 0.045)
+
+        let contrastScale = clamp(0.86 + (stdL - 0.21) * 1.15, 0.82, 1.20)
+        let blackLift = clamp((meanL - 0.48) * 0.14, -0.025, 0.045)
+        let satScale = clamp(meanChroma / 0.058, 0.72, 1.32)
+
+        let dim = 33
+        let denom = Float(dim - 1)
+        var cubeLines: [String] = [
+            "# ZeroSharpenCam Custom Style LUT",
+            "LUT_3D_SIZE \(dim)"
+        ]
+        cubeLines.reserveCapacity(dim * dim * dim + 2)
+
+        for bi in 0..<dim {
+            let b = Float(bi) / denom
+            for gi in 0..<dim {
+                let g = Float(gi) / denom
+                for ri in 0..<dim {
+                    let r = Float(ri) / denom
+                    var lab = rgbToOklab(r: r, g: g, b: b)
+
+                    let centeredL = (lab.L - 0.5) * contrastScale + 0.5 + blackLift * (1.0 - lab.L)
+                    lab.L = clamp(centeredL, 0.0, 1.0)
+
+                    let wShadow = max(0.0, 1.0 - lab.L * 2.2)
+                    let wHigh = max(0.0, (lab.L - 0.45) * 1.8)
+                    let wMid = max(0.0, 1.0 - abs(lab.L - 0.52) * 2.1)
+                    let wSum = max(0.001, wShadow + wMid + wHigh)
+
+                    let shiftA = (sShiftA * wShadow + mShiftA * wMid + hShiftA * wHigh) / wSum
+                    let shiftB = (sShiftB * wShadow + mShiftB * wMid + hShiftB * wHigh) / wSum
+
+                    let rolloff: Float = 1.0 - powf(abs(lab.L * 2.0 - 1.0), 3.2) * 0.65
+                    lab.a = lab.a * satScale + shiftA * rolloff
+                    lab.b = lab.b * satScale + shiftB * rolloff
+
+                    let outRGB = oklabToRGB(L: lab.L, a: lab.a, b: lab.b)
+                    cubeLines.append(String(format: "%.5f %.5f %.5f", outRGB.r, outRGB.g, outRGB.b))
+                }
+            }
+        }
+        return cubeLines.joined(separator: "\n")
+    }
+
+    static func parseCubeFile(
+        at url: URL,
+        sourceKind: LUTSourceKind = .cubeFile,
+        overrideDisplayName: String? = nil,
+        subtitle: String? = nil
+    ) -> LUTItem? {
+        guard let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fSize = attr[.size] as? Int,
+              fSize <= maxAllowedCubeFileBytes,
+              let content = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+
         var size = 0
         var cubeFloats: [Float] = []
 
         for line in content.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("TITLE") || trimmed.hasPrefix("DOMAIN") {
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("TITLE") || trimmed.hasPrefix("DOMAIN") || trimmed.hasPrefix("LUT_1D") {
                 continue
             }
             if trimmed.hasPrefix("LUT_3D_SIZE") {
-                size = Int(trimmed.components(separatedBy: .whitespaces).last ?? "0") ?? 0
-                if size > 0 {
-                    cubeFloats.reserveCapacity(size * size * size * 4)
-                }
+                let parsedSize = Int(trimmed.components(separatedBy: .whitespaces).last ?? "0") ?? 0
+                guard parsedSize >= 2 && parsedSize <= maxAllowedCubeDimension else { return nil }
+                size = parsedSize
+                cubeFloats.reserveCapacity(size * size * size * 4)
                 continue
             }
-            let parts = trimmed.components(separatedBy: .whitespaces).compactMap { Float($0) }
+            let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).compactMap { Float($0) }
             if parts.count == 3 {
-                cubeFloats.append(parts[0])
-                cubeFloats.append(parts[1])
-                cubeFloats.append(parts[2])
+                cubeFloats.append(clamp(parts[0], 0.0, 1.0))
+                cubeFloats.append(clamp(parts[1], 0.0, 1.0))
+                cubeFloats.append(clamp(parts[2], 0.0, 1.0))
                 cubeFloats.append(1.0)
             }
         }
 
-        guard size > 0, cubeFloats.count == size * size * size * 4 else { return nil }
+        guard size >= 2, cubeFloats.count == size * size * size * 4 else { return nil }
         let data = cubeFloats.withUnsafeBufferPointer { Data(buffer: $0) }
-        let displayName = url.deletingPathExtension().lastPathComponent
-        return LUTItem(id: url.lastPathComponent, name: displayName, dimension: size, cubeData: data)
+        let rawName = url.deletingPathExtension().lastPathComponent
+        let displayName = overrideDisplayName ?? String(rawName.prefix(8)).uppercased()
+        return LUTItem(
+            id: "\(sourceKind.rawValue)_\(url.lastPathComponent)",
+            name: displayName,
+            subtitle: subtitle,
+            dimension: size,
+            cubeData: data,
+            sourceKind: sourceKind,
+            fileURL: url
+        )
+    }
+
+    // MARK: - 7 款 Apple 系統濾鏡 (3 字母代號 CHR / FDE / INS / PRC / TRF / NOR / TNL)
+    private static func buildSystemPhotoFilterLUTs(lang: AppLanguage) -> [LUTItem] {
+        let dim = 17
+        let width = dim * dim
+        let height = dim
+        var srcBytes = [UInt8](repeating: 255, count: width * height * 4)
+        let denom = Float(dim - 1)
+
+        var pIdx = 0
+        for b in 0..<dim {
+            for g in 0..<dim {
+                for r in 0..<dim {
+                    srcBytes[pIdx]     = UInt8((Float(r) / denom * 255.0).rounded())
+                    srcBytes[pIdx + 1] = UInt8((Float(g) / denom * 255.0).rounded())
+                    srcBytes[pIdx + 2] = UInt8((Float(b) / denom * 255.0).rounded())
+                    srcBytes[pIdx + 3] = 255
+                    pIdx += 4
+                }
+            }
+        }
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let baseData = Data(srcBytes)
+        let baseCI = CIImage(
+            bitmapData: baseData,
+            bytesPerRow: width * 4,
+            size: CGSize(width: width, height: height),
+            format: .RGBA8,
+            colorSpace: cs
+        )
+        let bakeCtx = CIContext(options: [.workingColorSpace: cs])
+        var dstBytes = [UInt8](repeating: 0, count: width * height * 4)
+
+        return SystemPhotoFilterPreset.allCases.compactMap { preset in
+            guard let ciFilter = CIFilter(name: preset.rawValue) else { return nil }
+            ciFilter.setValue(baseCI, forKey: kCIInputImageKey)
+            guard let outCI = ciFilter.outputImage else { return nil }
+
+            bakeCtx.render(
+                outCI,
+                toBitmap: &dstBytes,
+                rowBytes: width * 4,
+                bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                format: .RGBA8,
+                colorSpace: cs
+            )
+
+            var floats = [Float](repeating: 1.0, count: width * height * 4)
+            for i in 0..<(width * height) {
+                floats[i * 4]     = Float(dstBytes[i * 4]) / 255.0
+                floats[i * 4 + 1] = Float(dstBytes[i * 4 + 1]) / 255.0
+                floats[i * 4 + 2] = Float(dstBytes[i * 4 + 2]) / 255.0
+                floats[i * 4 + 3] = 1.0
+            }
+            let cubeData = floats.withUnsafeBufferPointer { Data(buffer: $0) }
+            return LUTItem(
+                id: "sys_\(preset.rawValue)",
+                name: preset.codeName,
+                subtitle: preset.subtitle(lang: lang),
+                dimension: dim,
+                cubeData: cubeData,
+                sourceKind: .systemFilter,
+                fileURL: nil
+            )
+        }
+    }
+
+    // MARK: - 內建 4 組底片 LUT (統一 3 字母帥氣代號：NEG / GLD / AIR / MNO)
+    private static func buildFilmPresetLUTs(lang: AppLanguage) -> [LUTItem] {
+        [
+            makeProceduralLUT(
+                id: "builtin_classic_neg",
+                name: "NEG",
+                subtitle: lang == .zhHant ? "經典負片" : "Classic"
+            ) { r, g, b in
+                let cr = filmCurve(r, contrast: 1.12, lift: 0.025)
+                let cg = filmCurve(g, contrast: 1.08, lift: 0.028)
+                let cb = filmCurve(b, contrast: 1.04, lift: 0.035)
+                let lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+                return (
+                    clamp(cr * 1.03 + lum * 0.015 - (1.0 - lum) * 0.015, 0, 1),
+                    clamp(cg * 0.99 + (1.0 - lum) * 0.012, 0, 1),
+                    clamp(cb * 0.94 + (1.0 - lum) * 0.028, 0, 1)
+                )
+            },
+            makeProceduralLUT(
+                id: "builtin_warm_gold",
+                name: "GLD",
+                subtitle: lang == .zhHant ? "暖調金裝" : "Gold 200"
+            ) { r, g, b in
+                let cr = filmCurve(r, contrast: 1.08, lift: 0.020)
+                let cg = filmCurve(g, contrast: 1.06, lift: 0.018)
+                let cb = filmCurve(b, contrast: 1.02, lift: 0.010)
+                return (
+                    clamp(cr * 1.045 + 0.012, 0, 1),
+                    clamp(cg * 1.015 + 0.006, 0, 1),
+                    clamp(cb * 0.915, 0, 1)
+                )
+            },
+            makeProceduralLUT(
+                id: "builtin_airy_cyan",
+                name: "AIR",
+                subtitle: lang == .zhHant ? "清透日系" : "Airy Cyan"
+            ) { r, g, b in
+                let cr = filmCurve(r, contrast: 0.94, lift: 0.042)
+                let cg = filmCurve(g, contrast: 0.97, lift: 0.048)
+                let cb = filmCurve(b, contrast: 0.98, lift: 0.055)
+                return (
+                    clamp(cr * 0.98, 0, 1),
+                    clamp(cg * 1.015, 0, 1),
+                    clamp(cb * 1.035, 0, 1)
+                )
+            },
+            makeProceduralLUT(
+                id: "builtin_silver_mono",
+                name: "MNO",
+                subtitle: lang == .zhHant ? "銀鹽黑白" : "Monochrome"
+            ) { r, g, b in
+                let lum = 0.285 * r + 0.605 * g + 0.110 * b
+                let silver = filmCurve(lum, contrast: 1.16, lift: 0.022)
+                return (silver, silver, clamp(silver * 0.992, 0, 1))
+            }
+        ]
+    }
+
+    private static func makeProceduralLUT(
+        id: String,
+        name: String,
+        subtitle: String,
+        transform: (Float, Float, Float) -> (Float, Float, Float)
+    ) -> LUTItem {
+        let dim = 17
+        let denom = Float(dim - 1)
+        var floats: [Float] = []
+        floats.reserveCapacity(dim * sizeCubeHelper(dim) * 4)
+        for bi in 0..<dim {
+            let b = Float(bi) / denom
+            for gi in 0..<dim {
+                let g = Float(gi) / denom
+                for ri in 0..<dim {
+                    let r = Float(ri) / denom
+                    let (or, og, ob) = transform(r, g, b)
+                    floats.append(or)
+                    floats.append(og)
+                    floats.append(ob)
+                    floats.append(1.0)
+                }
+            }
+        }
+        let data = floats.withUnsafeBufferPointer { Data(buffer: $0) }
+        return LUTItem(id: id, name: name, subtitle: subtitle, dimension: dim, cubeData: data, sourceKind: .builtIn, fileURL: nil)
+    }
+
+    private static func sizeCubeHelper(_ dim: Int) -> Int { dim * dim }
+
+    private static func filmCurve(_ x: Float, contrast: Float, lift: Float) -> Float {
+        let s = (x - 0.5) * contrast + 0.5
+        return clamp(s * (1.0 - lift) + lift, 0.0, 1.0)
+    }
+
+    private static func srgbToLinear(_ c: Float) -> Float {
+        c <= 0.04045 ? (c / 12.92) : powf((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static func linearToSrgb(_ c: Float) -> Float {
+        let v = max(0.0, min(1.0, c))
+        return v <= 0.0031308 ? (12.92 * v) : (1.055 * powf(v, 1.0 / 2.4) - 0.055)
+    }
+
+    private static func rgbToOklab(r: Float, g: Float, b: Float) -> (L: Float, a: Float, b: Float) {
+        let lr = srgbToLinear(r)
+        let lg = srgbToLinear(g)
+        let lb = srgbToLinear(b)
+
+        let l = cbrtf(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+        let m = cbrtf(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+        let s = cbrtf(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+
+        return (
+            L: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        )
+    }
+
+    private static func oklabToRGB(L: Float, a: Float, b: Float) -> (r: Float, g: Float, b: Float) {
+        let l_ = L + 0.3963377774 * a + 0.2158037573 * b
+        let m_ = L - 0.1055613458 * a - 0.0638541728 * b
+        let s_ = L - 0.0894841775 * a - 1.2914855480 * b
+
+        let l = l_ * l_ * l_
+        let m = m_ * m_ * m_
+        let s = s_ * s_ * s_
+
+        let lr = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        let lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        let lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+
+        return (linearToSrgb(lr), linearToSrgb(lg), linearToSrgb(lb))
+    }
+
+    private static func clamp(_ v: Float, _ low: Float, _ high: Float) -> Float {
+        max(low, min(high, v))
+    }
+
+    private static func sanitizeFilename(_ name: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\?%*|\"<>:")
+        let cleaned = name.components(separatedBy: invalid).joined(separator: "_")
+        return cleaned.isEmpty ? "LUT" : cleaned
+    }
+
+    private static func uniqueDestinationURL(prefix: String, name: String) -> URL {
+        var candidate = userLUTDirectory.appendingPathComponent("\(prefix)\(name).cube")
+        var counter = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = userLUTDirectory.appendingPathComponent("\(prefix)\(name)_\(counter).cube")
+            counter += 1
+        }
+        return candidate
     }
 }
