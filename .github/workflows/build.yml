@@ -39,7 +39,7 @@ jobs:
           zip -r ZeroSharpenCam.ipa Payload
 
       - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ZeroSharpenCam-IPA
           path: ZeroSharpenCam.ipa
