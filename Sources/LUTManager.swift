@@ -218,18 +218,25 @@ enum LUTManager {
         customName: String?,
         lang: AppLanguage
     ) throws -> LUTItem {
+        guard let cgImage = image.cgImage else {
+            throw NSError(domain: "LUTManager", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: lang == .zhHant ? "無法讀取照片像素" : "Cannot read photo pixels"
+            ])
+        }
+        return try addCustomStyleFromCGImage(cgImage, customName: customName, lang: lang)
+    }
+
+    static func addCustomStyleFromCGImage(
+        _ cgImage: CGImage,
+        customName: String?,
+        lang: AppLanguage
+    ) throws -> LUTItem {
         var metas = loadCustomStyleMetas()
         guard metas.count < maxCustomStyleCount else {
             throw NSError(domain: "LUTManager", code: -20, userInfo: [
                 NSLocalizedDescriptionKey: lang == .zhHant
                     ? "自訂風格最多儲存 3 組（長按現有自訂風格可刪除或重新命名）"
                     : "Maximum 3 custom styles reached (manage existing styles first)"
-            ])
-        }
-
-        guard let cgImage = image.cgImage else {
-            throw NSError(domain: "LUTManager", code: -2, userInfo: [
-                NSLocalizedDescriptionKey: lang == .zhHant ? "無法讀取照片像素" : "Cannot read photo pixels"
             ])
         }
 

@@ -1,10 +1,15 @@
 import SwiftUI
 import CoreImage
+import Metal
 import Photos
 import PhotosUI
 import UIKit
 
-struct PhotoEditParameters: Equatable {
+private struct SendableCIImageBox: @unchecked Sendable {
+    let ciImage: CIImage
+}
+
+struct PhotoEditParameters: Equatable, Sendable {
     var exposureEV: Float = 0.0
     var contrast: Float = 1.0
     var highlights: Float = 1.0
@@ -30,6 +35,114 @@ struct PhotoEditParameters: Equatable {
         selectedLUT != nil ||
         cropRatio != nil ||
         quarterTurns != 0
+    }
+}
+
+/// 獨立於 SwiftUI View (@MainActor) 之外的純影像處理管線，可安全於背景執行緒與主執行緒呼叫
+private enum PhotoEditPipeline {
+    nonisolated(unsafe) static let sharedCIContext: CIContext = {
+        if let dev = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: dev, options: [
+                .workingColorSpace: CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB(),
+                .cacheIntermediates: false
+            ])
+        }
+        return CIContext(options: [.useSoftwareRenderer: false])
+    }()
+
+    static func applyEdits(to input: CIImage, params: PhotoEditParameters) -> CIImage {
+        var img = input
+
+        for _ in 0..<(params.quarterTurns % 4) {
+            img = img.oriented(.right)
+        }
+        if img.extent.origin != .zero {
+            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
+        }
+
+        if let ratio = params.cropRatio {
+            img = MetalCameraRenderer.centerCrop(image: img, portraitWidthToHeight: ratio.portraitWidthToHeight)
+            if img.extent.origin != .zero {
+                img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
+            }
+        }
+
+        if abs(params.exposureEV) > 0.01, let f = CIFilter(name: "CIExposureAdjust") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(params.exposureEV, forKey: "inputEV")
+            if let out = f.outputImage { img = out }
+        }
+
+        if (abs(params.highlights - 1.0) > 0.01 || abs(params.shadows) > 0.01),
+           let f = CIFilter(name: "CIHighlightShadowAdjust") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(params.highlights, forKey: "inputHighlightAmount")
+            f.setValue(params.shadows, forKey: "inputShadowAmount")
+            if let out = f.outputImage { img = out }
+        }
+
+        if abs(params.warmthKelvin - 5200) > 25, let f = CIFilter(name: "CITemperatureAndTint") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(CIVector(x: 5200, y: 0), forKey: "inputNeutral")
+            f.setValue(CIVector(x: CGFloat(params.warmthKelvin), y: 0), forKey: "inputTargetNeutral")
+            if let out = f.outputImage { img = out }
+        }
+
+        if (abs(params.contrast - 1.0) > 0.01 || abs(params.saturation - 1.0) > 0.01),
+           let f = CIFilter(name: "CIColorControls") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(params.contrast, forKey: kCIInputContrastKey)
+            f.setValue(params.saturation, forKey: kCIInputSaturationKey)
+            if let out = f.outputImage { img = out }
+        }
+
+        if let lutFilter = params.selectedLUT?.makeFilter(intensity: params.lutIntensity) {
+            lutFilter.setValue(img, forKey: kCIInputImageKey)
+            if let out = lutFilter.outputImage { img = out }
+        }
+
+        if params.vignette > 0.01, let f = CIFilter(name: "CIVignette") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(params.vignette, forKey: kCIInputIntensityKey)
+            f.setValue(1.35, forKey: kCIInputRadiusKey)
+            if let out = f.outputImage { img = out }
+        }
+
+        if params.filmGrain > 0.01,
+           let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
+            let ext = img.extent
+            let croppedNoise = noise.cropped(to: ext)
+            if let mono = CIFilter(name: "CIColorMatrix") {
+                mono.setValue(croppedNoise, forKey: kCIInputImageKey)
+                let g = CGFloat(params.filmGrain * 0.35)
+                let bias = 0.5 - g * 0.5
+                mono.setValue(CIVector(x: g, y: 0, z: 0, w: 0), forKey: "inputRVector")
+                mono.setValue(CIVector(x: g, y: 0, z: 0, w: 0), forKey: "inputGVector")
+                mono.setValue(CIVector(x: g, y: 0, z: 0, w: 0), forKey: "inputBVector")
+                mono.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                mono.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
+                if let grainLayer = mono.outputImage,
+                   let blend = CIFilter(name: "CISoftLightBlendMode") {
+                    blend.setValue(grainLayer, forKey: kCIInputImageKey)
+                    blend.setValue(img, forKey: kCIInputBackgroundImageKey)
+                    if let out = blend.outputImage {
+                        img = out.cropped(to: ext)
+                    }
+                }
+            }
+        }
+
+        return img
+    }
+
+    static func encodeJPEG(ciImage: CIImage, params: PhotoEditParameters, quality: CGFloat) -> Data? {
+        let finalCI = applyEdits(to: ciImage, params: params)
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        return sharedCIContext.jpegRepresentation(
+            of: finalCI,
+            colorSpace: colorSpace,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
+        )
     }
 }
 
@@ -111,19 +224,8 @@ struct PhotoEditorView: View {
 
     @State private var libraryPickerItem: PhotosPickerItem? = nil
 
-    // 提取此照片色調新增為自訂風格（上限 3 組）
     @State private var showSlotNamingAlert = false
     @State private var slotNameDraft: String = ""
-
-    private static let editorCIContext: CIContext = {
-        if let dev = MTLCreateSystemDefaultDevice() {
-            return CIContext(mtlDevice: dev, options: [
-                .workingColorSpace: CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB(),
-                .cacheIntermediates: false
-            ])
-        }
-        return CIContext(options: [.useSoftwareRenderer: false])
-    }()
 
     var body: some View {
         NavigationStack {
@@ -176,11 +278,9 @@ struct PhotoEditorView: View {
                                             .clipShape(Capsule())
                                     }
 
-                                    // 將目前照片色調新增為自訂風格（最多 3 組，自動排在原圖左方）
                                     Button {
                                         if cam.customStyleCount >= LUTManager.maxCustomStyleCount {
-                                            saveBanner = settings.tr("自訂風格最多 3 組", "Max 3 Custom Styles")
-                                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { saveBanner = nil }
+                                            showTemporaryBanner(settings.tr("自訂風格最多 3 組", "Max 3 Custom Styles"))
                                         } else {
                                             slotNameDraft = "C0\(cam.customStyleCount + 1)"
                                             showSlotNamingAlert = true
@@ -288,8 +388,7 @@ struct PhotoEditorView: View {
                 Button(settings.tr("儲存", "Save")) {
                     if let srcUI = renderedPreview ?? originalPreview {
                         cam.addCustomStyle(srcUI, customName: slotNameDraft, lang: settings.language)
-                        saveBanner = settings.tr("✓ 已新增至原圖左方", "✓ Added left of OFF")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { saveBanner = nil }
+                        showTemporaryBanner(settings.tr("✓ 已新增至原圖左方", "✓ Added left of OFF"))
                     }
                 }
             } message: {
@@ -307,6 +406,16 @@ struct PhotoEditorView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func showTemporaryBanner(_ text: String) {
+        saveBanner = text
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if saveBanner == text {
+                saveBanner = nil
+            }
+        }
     }
 
     // MARK: - 編輯控制面板
@@ -366,15 +475,14 @@ struct PhotoEditorView: View {
                 }
             }
 
-            // 包含：3 組自訂風格槽位 + 內建底片 LUT + Apple 系統濾鏡 + .cube
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     Button {
                         params.selectedLUT = nil
                         updatePreviewImage()
                     } label: {
-                        Text(settings.tr("原圖", "Original"))
-                            .font(.system(size: 12, weight: .bold))
+                        Text(settings.tr("原圖", "OFF"))
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
                             .background(params.selectedLUT == nil ? Color.white : Color.white.opacity(0.12))
@@ -390,7 +498,7 @@ struct PhotoEditorView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text(cam.localizedLUTName(lut, lang: settings.language))
-                                    .font(.system(size: 12, weight: .bold))
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 if lut.sourceKind == .customStyle {
                                     Text("USR")
                                         .font(.system(size: 8, weight: .heavy))
@@ -560,7 +668,7 @@ struct PhotoEditorView: View {
         }
     }
 
-    // MARK: - 影像載入與零銳化管線
+    // MARK: - 影像載入與零銳化預覽更新 (@MainActor)
     private func loadInitialSourceIfNeeded() {
         guard fullSourceCI == nil else { return }
         if let rawData = initialRawData {
@@ -606,98 +714,15 @@ struct PhotoEditorView: View {
 
     private func updatePreviewImage() {
         guard let base = previewSourceCI else { return }
-        let processed = Self.applyEdits(to: base, params: params)
+        let processed = PhotoEditPipeline.applyEdits(to: base, params: params)
         renderedPreview = renderUIImage(from: processed)
     }
 
     private func renderUIImage(from ciImage: CIImage) -> UIImage? {
-        guard let cg = Self.editorCIContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
+        guard let cg = PhotoEditPipeline.sharedCIContext.createCGImage(ciImage, from: ciImage.extent) else {
+            return nil
+        }
         return UIImage(cgImage: cg)
-    }
-
-    private static func applyEdits(to input: CIImage, params: PhotoEditParameters) -> CIImage {
-        var img = input
-
-        for _ in 0..<(params.quarterTurns % 4) {
-            img = img.oriented(.right)
-        }
-        if img.extent.origin != .zero {
-            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
-        }
-
-        if let ratio = params.cropRatio {
-            img = MetalCameraRenderer.centerCrop(image: img, portraitWidthToHeight: ratio.portraitWidthToHeight)
-            if img.extent.origin != .zero {
-                img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
-            }
-        }
-
-        if abs(params.exposureEV) > 0.01, let f = CIFilter(name: "CIExposureAdjust") {
-            f.setValue(img, forKey: kCIInputImageKey)
-            f.setValue(params.exposureEV, forKey: "inputEV")
-            if let out = f.outputImage { img = out }
-        }
-
-        if (abs(params.highlights - 1.0) > 0.01 || abs(params.shadows) > 0.01),
-           let f = CIFilter(name: "CIHighlightShadowAdjust") {
-            f.setValue(img, forKey: kCIInputImageKey)
-            f.setValue(params.highlights, forKey: "inputHighlightAmount")
-            f.setValue(params.shadows, forKey: "inputShadowAmount")
-            if let out = f.outputImage { img = out }
-        }
-
-        if abs(params.warmthKelvin - 5200) > 25, let f = CIFilter(name: "CITemperatureAndTint") {
-            f.setValue(img, forKey: kCIInputImageKey)
-            f.setValue(CIVector(x: 5200, y: 0), forKey: "inputNeutral")
-            f.setValue(CIVector(x: CGFloat(params.warmthKelvin), y: 0), forKey: "inputTargetNeutral")
-            if let out = f.outputImage { img = out }
-        }
-
-        if (abs(params.contrast - 1.0) > 0.01 || abs(params.saturation - 1.0) > 0.01),
-           let f = CIFilter(name: "CIColorControls") {
-            f.setValue(img, forKey: kCIInputImageKey)
-            f.setValue(params.contrast, forKey: kCIInputContrastKey)
-            f.setValue(params.saturation, forKey: kCIInputSaturationKey)
-            if let out = f.outputImage { img = out }
-        }
-
-        if let lutFilter = params.selectedLUT?.makeFilter(intensity: params.lutIntensity) {
-            lutFilter.setValue(img, forKey: kCIInputImageKey)
-            if let out = lutFilter.outputImage { img = out }
-        }
-
-        if params.vignette > 0.01, let f = CIFilter(name: "CIVignette") {
-            f.setValue(img, forKey: kCIInputImageKey)
-            f.setValue(params.vignette, forKey: kCIInputIntensityKey)
-            f.setValue(1.35, forKey: kCIInputRadiusKey)
-            if let out = f.outputImage { img = out }
-        }
-
-        if params.filmGrain > 0.01,
-           let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
-            let ext = img.extent
-            let croppedNoise = noise.cropped(to: ext)
-            if let mono = CIFilter(name: "CIColorMatrix") {
-                mono.setValue(croppedNoise, forKey: kCIInputImageKey)
-                let g = CGFloat(params.filmGrain * 0.35)
-                let bias = 0.5 - g * 0.5
-                mono.setValue(CIVector(x: g, y: 0, z: 0, w: 0), forKey: "inputRVector")
-                mono.setValue(CIVector(x: g, y: 0, z: 0, w: 0), forKey: "inputGVector")
-                mono.setValue(CIVector(x: g, y: 0, z: 0, w: 0), forKey: "inputBVector")
-                mono.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
-                mono.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
-                if let grainLayer = mono.outputImage,
-                   let blend = CIFilter(name: "CISoftLightBlendMode") {
-                    blend.setValue(grainLayer, forKey: kCIInputImageKey)
-                    blend.setValue(img, forKey: kCIInputBackgroundImageKey)
-                    if let out = blend.outputImage {
-                        img = out.cropped(to: ext)
-                    }
-                }
-            }
-        }
-
-        return img
     }
 
     private func exportAndSaveEditedPhoto() {
@@ -706,42 +731,35 @@ struct PhotoEditorView: View {
         let currentParams = params
         let quality = settings.jpegQuality.compressionValue
         let lang = settings.language
+        let ciBox = SendableCIImageBox(ciImage: full)
 
-        Task.detached(priority: .userInitiated) {
-            // 另存新檔預設不帶入原始隱私 EXIF GPS，確保分享安全
-            let finalCI = Self.applyEdits(to: full, params: currentParams)
-            let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-            guard let jpegData = Self.editorCIContext.jpegRepresentation(
-                of: finalCI,
-                colorSpace: colorSpace,
-                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
-            ) else {
-                await MainActor.run { isSaving = false }
+        Task { @MainActor in
+            let jpegData = await Task.detached(priority: .userInitiated) {
+                PhotoEditPipeline.encodeJPEG(ciImage: ciBox.ciImage, params: currentParams, quality: quality)
+            }.value
+
+            guard let jpegData else {
+                isSaving = false
                 return
             }
 
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-                guard status == .authorized || status == .limited else {
-                    Task { @MainActor in
-                        isSaving = false
-                        saveBanner = lang == .zhHant ? "請開啟相簿權限" : "Photo Permission Needed"
-                    }
-                    return
-                }
-                PHPhotoLibrary.shared().performChanges({
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                isSaving = false
+                showTemporaryBanner(lang == .zhHant ? "請開啟相簿權限" : "Photo Permission Needed")
+                return
+            }
+
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
                     let req = PHAssetCreationRequest.forAsset()
                     req.addResource(with: .photo, data: jpegData, options: nil)
-                }) { ok, _ in
-                    Task { @MainActor in
-                        isSaving = false
-                        saveBanner = ok
-                            ? (lang == .zhHant ? "✓ 已另存成品至相簿" : "✓ Saved Copy")
-                            : (lang == .zhHant ? "儲存失敗" : "Save Failed")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                            saveBanner = nil
-                        }
-                    }
                 }
+                isSaving = false
+                showTemporaryBanner(lang == .zhHant ? "✓ 已另存成品至相簿" : "✓ Saved Copy")
+            } catch {
+                isSaving = false
+                showTemporaryBanner(lang == .zhHant ? "儲存失敗" : "Save Failed")
             }
         }
     }

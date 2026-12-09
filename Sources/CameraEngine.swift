@@ -3,8 +3,13 @@ import AVFoundation
 import CoreImage
 import CoreLocation
 import ImageIO
+import Metal
 import Photos
 import UIKit
+
+struct SendableCGImageBox: @unchecked Sendable {
+    let cgImage: CGImage
+}
 
 enum CameraCaptureMode: String, CaseIterable, Identifiable, Sendable {
     case photo
@@ -132,7 +137,7 @@ struct CameraLensOption: Identifiable, Equatable, Sendable {
     let aperture: Float
 }
 
-struct CapturedPhotoSummary: Identifiable {
+struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
     let id = UUID()
     let previewImage: UIImage
     let rawImageData: Data?
@@ -168,7 +173,7 @@ private struct PendingVideoConfig: Sendable {
 
 @MainActor
 final class CameraEngine: NSObject, ObservableObject {
-    // MARK: - 模式與狀態
+    // MARK: - 模式與狀態 (@MainActor UI 狀態)
     @Published var captureMode: CameraCaptureMode = .photo
     @Published var isCapturing = false
     @Published var isRecordingVideo = false
@@ -248,26 +253,28 @@ final class CameraEngine: NSObject, ObservableObject {
     var activeVideoStabilization: Bool = false
     var activeRecordAudio: Bool = true
 
-    let renderer = MetalCameraRenderer()
+    // MARK: - 跨佇列硬體管線成員 (明確標註 nonisolated / nonisolated(unsafe) 以符合 Swift 6 嚴格並行檢查)
+    nonisolated let renderer = MetalCameraRenderer()
 
-    private let session = AVCaptureSession()
-    private let photoOutput = AVCapturePhotoOutput()
-    private let videoOutput = AVCaptureVideoDataOutput()
-    private let audioOutput = AVCaptureAudioDataOutput()
-    private let sessionQueue = DispatchQueue(label: "cam.session.queue", qos: .userInitiated)
-    private let videoQueue = DispatchQueue(label: "cam.video.queue", qos: .userInteractive)
-    private let photoCIContext: CIContext
+    nonisolated(unsafe) private let session = AVCaptureSession()
+    nonisolated(unsafe) private let photoOutput = AVCapturePhotoOutput()
+    nonisolated(unsafe) private let videoOutput = AVCaptureVideoDataOutput()
+    nonisolated(unsafe) private let audioOutput = AVCaptureAudioDataOutput()
+    private nonisolated let sessionQueue = DispatchQueue(label: "cam.session.queue", qos: .userInitiated)
+    private nonisolated let videoQueue = DispatchQueue(label: "cam.video.queue", qos: .userInteractive)
+    nonisolated(unsafe) private let photoCIContext: CIContext
 
-    private var currentDevice: AVCaptureDevice?
-    private var currentInput: AVCaptureDeviceInput?
-    private var audioDeviceInput: AVCaptureDeviceInput?
+    nonisolated(unsafe) private var currentDevice: AVCaptureDevice?
+    nonisolated(unsafe) private var currentInput: AVCaptureDeviceInput?
+    nonisolated(unsafe) private var audioDeviceInput: AVCaptureDeviceInput?
+
     private var frontLensOption: CameraLensOption?
     private var lastRearLens: CameraLensOption?
 
     private var countdownTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
-    private var telemetryTimer: Timer?
-    private var recordingTimer: Timer?
+    private var telemetryTask: Task<Void, Never>?
+    private var recordingTimerTask: Task<Void, Never>?
     private var simulatorBaseImage: CIImage?
 
     nonisolated(unsafe) private var activePreviewFilter: CIFilter?
@@ -275,7 +282,7 @@ final class CameraEngine: NSObject, ObservableObject {
     nonisolated(unsafe) private var activeVideoWriter: LUTVideoWriter?
     nonisolated(unsafe) private var pendingVideoConfig: PendingVideoConfig?
 
-    private let pendingLock = NSLock()
+    private nonisolated let pendingLock = NSLock()
     nonisolated(unsafe) private var pendingCaptures: [Int64: PendingCaptureContext] = [:]
 
     override init() {
@@ -318,13 +325,11 @@ final class CameraEngine: NSObject, ObservableObject {
         captureMode = mode
 
         if mode == .video {
-            // 錄影畫面固定使用 16:9 構圖預覽；切回拍照時恢復使用者比例
             renderer.setTargetPortraitRatio(9.0 / 16.0)
             if activeRecordAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                    Task { @MainActor in
-                        self?.reconfigureSessionForActiveMode()
-                    }
+                Task { @MainActor [weak self] in
+                    _ = await AVCaptureDevice.requestAccess(for: .audio)
+                    self?.reconfigureSessionForActiveMode()
                 }
                 return
             }
@@ -369,7 +374,6 @@ final class CameraEngine: NSObject, ObservableObject {
                     self.session.sessionPreset = .hd1920x1080
                 }
 
-                // 若允許收音且麥克風已授權，掛載音訊輸入與輸出
                 if wantAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
                     if self.audioDeviceInput == nil,
                        let mic = AVCaptureDevice.default(for: .audio),
@@ -385,7 +389,6 @@ final class CameraEngine: NSObject, ObservableObject {
                     }
                 }
 
-                // 設定目標幀率 (檢查硬體支援範圍避免拋出例外)
                 if let dev = self.currentDevice {
                     let supportsFPS = dev.activeFormat.videoSupportedFrameRateRanges.contains {
                         $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate
@@ -517,17 +520,14 @@ final class CameraEngine: NSObject, ObservableObject {
         case .authorized:
             if !session.isRunning {
                 configureSession(with: currentLens)
-                startTelemetryTimer()
+                startTelemetryLoop()
             }
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if granted {
-                        self.configureSession(with: self.currentLens)
-                        self.startTelemetryTimer()
-                    }
-                }
+            Task { @MainActor [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard let self, granted else { return }
+                self.configureSession(with: self.currentLens)
+                self.startTelemetryLoop()
             }
         default:
             break
@@ -612,7 +612,8 @@ final class CameraEngine: NSObject, ObservableObject {
         let maxI = format.maxISO
         let aperture = device.lensAperture
 
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             self.supportsPureBayerRaw = hasPureRaw
             self.sensorFormatBadge = fullBadge
             self.shortSensorSpec = hasPureRaw ? "\(shortSpec) 12MP" : "YUV"
@@ -658,7 +659,9 @@ final class CameraEngine: NSObject, ObservableObject {
             return
         }
 
-        let stab = (captureMode == .video && activeVideoStabilization)
+        let isPhotoMode = (captureMode == .photo)
+        let stab = (!isPhotoMode && activeVideoStabilization)
+
         sessionQueue.async { [weak self] in
             guard let self,
                   let newDevice = AVCaptureDevice.default(lens.deviceType, for: .video, position: lens.position),
@@ -676,7 +679,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.session.addInput(oldInput)
             }
 
-            if self.captureMode == .photo {
+            if isPhotoMode {
                 if #available(iOS 14.3, *) {
                     self.photoOutput.isAppleProRAWEnabled = false
                 }
@@ -720,6 +723,7 @@ final class CameraEngine: NSObject, ObservableObject {
             x: clampedY,
             y: isUsingFrontCamera ? clampedX : (1.0 - clampedX)
         )
+        let manualExp = isManualExposure
 
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentDevice else { return }
@@ -729,7 +733,7 @@ final class CameraEngine: NSObject, ObservableObject {
                     device.focusPointOfInterest = devicePoint
                     device.focusMode = lockAEAF ? .locked : .autoFocus
                 }
-                if !self.isManualExposure && device.isExposurePointOfInterestSupported {
+                if !manualExp && device.isExposurePointOfInterestSupported {
                     device.exposurePointOfInterest = devicePoint
                     device.exposureMode = lockAEAF ? .locked : .continuousAutoExposure
                 }
@@ -896,12 +900,14 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 即時硬體參數回讀
-    private func startTelemetryTimer() {
-        telemetryTimer?.invalidate()
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollLiveDeviceTelemetry()
+    // MARK: - 即時硬體參數回讀 (純 @MainActor 非同步迴圈，避免 Timer @Sendable 警告)
+    private func startTelemetryLoop() {
+        telemetryTask?.cancel()
+        telemetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard let self, !Task.isCancelled else { break }
+                self.pollLiveDeviceTelemetry()
             }
         }
     }
@@ -934,11 +940,12 @@ final class CameraEngine: NSObject, ObservableObject {
     private func syncPreviewLUT() {
         let chosen = selectedLUT
         let strength = lutIntensity
+        if isSimulatorMode {
+            renderSimulatorFrame()
+            return
+        }
         videoQueue.async { [weak self] in
             self?.activePreviewFilter = chosen?.makeFilter(intensity: strength)
-            if self?.isSimulatorMode == true {
-                Task { @MainActor in self?.renderSimulatorFrame() }
-            }
         }
     }
 
@@ -976,25 +983,35 @@ final class CameraEngine: NSObject, ObservableObject {
             showToast(lang == .zhHant ? "自訂風格最多 3 組" : "Max 3 custom styles")
             return
         }
+        guard let cg = image.cgImage else {
+            showToast(lang == .zhHant ? "無法讀取照片像素" : "Cannot read photo pixels")
+            return
+        }
+
         showToast(lang == .zhHant ? "提取照片色調中..." : "Extracting style...")
-        Task.detached(priority: .userInitiated) {
+        let cgBox = SendableCGImageBox(cgImage: cg)
+
+        Task { @MainActor [weak self] in
             do {
-                let created = try LUTManager.addCustomStyleFromPhoto(
-                    image,
-                    customName: customName,
-                    lang: lang
+                let created = try await Task.detached(priority: .userInitiated) {
+                    try LUTManager.addCustomStyleFromCGImage(
+                        cgBox.cgImage,
+                        customName: customName,
+                        lang: lang
+                    )
+                }.value
+
+                guard let self else { return }
+                self.availableLUTs = LUTManager.loadAllLUTs(lang: lang)
+                self.selectedLUT = self.availableLUTs.first(where: { $0.id == created.id }) ?? created
+                self.lutIntensity = 1.0
+                self.showToast(
+                    lang == .zhHant
+                        ? "✓ 已新增至原圖左方 [\(created.name)] (\(self.customStyleCount)/3)"
+                        : "✓ Added [\(created.name)] (\(self.customStyleCount)/3)"
                 )
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.availableLUTs = LUTManager.loadAllLUTs(lang: lang)
-                    self.selectedLUT = self.availableLUTs.first(where: { $0.id == created.id }) ?? created
-                    self.lutIntensity = 1.0
-                    self.showToast(lang == .zhHant ? "✓ 已新增至原圖左方 [\(created.name)] (\(self.customStyleCount)/3)" : "✓ Added [\(created.name)] (\(self.customStyleCount)/3)")
-                }
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.showToast(error.localizedDescription)
-                }
+                self?.showToast(error.localizedDescription)
             }
         }
     }
@@ -1075,10 +1092,12 @@ final class CameraEngine: NSObject, ObservableObject {
         guard !isRecordingVideo else { return }
         isRecordingVideo = true
         recordingSeconds = 0
-        recordingTimer?.invalidate()
-        recordingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.recordingSeconds += 1
+        recordingTimerTask?.cancel()
+        recordingTimerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.isRecordingVideo else { break }
+                self.recordingSeconds += 1
             }
         }
 
@@ -1110,8 +1129,8 @@ final class CameraEngine: NSObject, ObservableObject {
         guard isRecordingVideo else { return }
         isRecordingVideo = false
         let finalDuration = recordingSeconds
-        recordingTimer?.invalidate()
-        recordingTimer = nil
+        recordingTimerTask?.cancel()
+        recordingTimerTask = nil
 
         if isSimulatorMode {
             if var img = simulatorBaseImage {
@@ -1150,55 +1169,62 @@ final class CameraEngine: NSObject, ObservableObject {
             guard let writer = self.activeVideoWriter else { return }
             self.activeVideoWriter = nil
 
-            writer.finish { finishedURL in
+            writer.finish { [weak self] finishedURL in
                 guard let url = finishedURL else {
-                    Task { @MainActor in
-                        self.showToast(lang == .zhHant ? "錄影時間過短或編碼失敗" : "Video recording failed")
+                    Task { @MainActor [weak self] in
+                        self?.showToast(lang == .zhHant ? "錄影時間過短或編碼失敗" : "Video recording failed")
                     }
                     return
                 }
 
-                // 擷取影片首幀縮圖
-                let asset = AVAsset(url: url)
-                let gen = AVAssetImageGenerator(asset: asset)
-                gen.appliesPreferredTrackTransform = true
-                let thumbCG = try? gen.copyCGImage(at: .zero, actualTime: nil)
-                let thumbImg = thumbCG.map { UIImage(cgImage: $0) }
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let asset = AVAsset(url: url)
+                    let gen = AVAssetImageGenerator(asset: asset)
+                    gen.appliesPreferredTrackTransform = true
+                    let thumbCG = try? gen.copyCGImage(at: .zero, actualTime: nil)
+                    let cgBox = thumbCG.map { SendableCGImageBox(cgImage: $0) }
 
-                PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                    let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
                     guard status == .authorized || status == .limited else {
                         try? FileManager.default.removeItem(at: url)
-                        Task { @MainActor in
-                            self.showToast(lang == .zhHant ? "請開啟相簿權限" : "Photo Permission Needed")
+                        await MainActor.run { [weak self] in
+                            self?.showToast(lang == .zhHant ? "請開啟相簿權限" : "Photo Permission Needed")
                         }
                         return
                     }
 
-                    PHPhotoLibrary.shared().performChanges({
-                        let req = PHAssetCreationRequest.forAsset()
-                        req.location = loc
-                        req.addResource(with: .video, fileURL: url, options: nil)
-                    }) { success, _ in
-                        try? FileManager.default.removeItem(at: url)
-                        Task { @MainActor in
-                            if success {
-                                self.showToast(lang == .zhHant ? "✓ 影片已儲存至相簿" : "✓ Video Saved")
-                                if let thumbImg {
-                                    self.appendGalleryItem(CapturedPhotoSummary(
-                                        previewImage: thumbImg,
-                                        rawImageData: nil,
-                                        isVideo: true,
-                                        formatLabel: "MOV",
-                                        bayerBadge: specBadge,
-                                        lutName: lutTag,
-                                        resolutionText: specBadge,
-                                        locationText: locText,
-                                        timestamp: Date()
-                                    ))
-                                }
-                            } else {
-                                self.showToast(lang == .zhHant ? "影片寫入相簿失敗" : "Video Save Failed")
+                    let savedOK: Bool
+                    do {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            let req = PHAssetCreationRequest.forAsset()
+                            req.location = loc
+                            req.addResource(with: .video, fileURL: url, options: nil)
+                        }
+                        savedOK = true
+                    } catch {
+                        savedOK = false
+                    }
+                    try? FileManager.default.removeItem(at: url)
+
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if savedOK {
+                            self.showToast(lang == .zhHant ? "✓ 影片已儲存至相簿" : "✓ Video Saved")
+                            if let cgBox {
+                                self.appendGalleryItem(CapturedPhotoSummary(
+                                    previewImage: UIImage(cgImage: cgBox.cgImage),
+                                    rawImageData: nil,
+                                    isVideo: true,
+                                    formatLabel: "MOV",
+                                    bayerBadge: specBadge,
+                                    lutName: lutTag,
+                                    resolutionText: specBadge,
+                                    locationText: locText,
+                                    timestamp: Date()
+                                ))
                             }
+                        } else {
+                            self.showToast(lang == .zhHant ? "影片寫入相簿失敗" : "Video Save Failed")
                         }
                     }
                 }
@@ -1270,8 +1296,8 @@ final class CameraEngine: NSObject, ObservableObject {
             self.pendingCaptures[settings.uniqueID] = context
             self.pendingLock.unlock()
 
-            Task { @MainActor in
-                self.isCapturing = true
+            Task { @MainActor [weak self] in
+                self?.isCapturing = true
             }
 
             self.photoOutput.capturePhoto(with: settings, delegate: self)
@@ -1419,7 +1445,8 @@ final class CameraEngine: NSObject, ObservableObject {
         let ratio = aspectRatio
         let locText = activeLocationText
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard let self, var img = self.simulatorBaseImage else { return }
             if let filter = chosenLUT?.makeFilter(intensity: self.lutIntensity) {
                 filter.setValue(img, forKey: kCIInputImageKey)
@@ -1541,15 +1568,15 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
         pendingLock.unlock()
 
         if let error {
-            Task { @MainActor in
-                self.isCapturing = false
-                self.showToast(error.localizedDescription)
+            Task { @MainActor [weak self] in
+                self?.isCapturing = false
+                self?.showToast(error.localizedDescription)
             }
             return
         }
 
         guard let fileData = photo.fileDataRepresentation() else {
-            Task { @MainActor in self.isCapturing = false }
+            Task { @MainActor [weak self] in self?.isCapturing = false }
             return
         }
 
@@ -1574,7 +1601,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
         }
 
         guard var outputImage = workingImage else {
-            Task { @MainActor in self.isCapturing = false }
+            Task { @MainActor [weak self] in self?.isCapturing = false }
             return
         }
 
@@ -1606,97 +1633,101 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             colorSpace: colorSpace,
             options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: jpegQuality]
         ) else {
-            Task { @MainActor in self.isCapturing = false }
+            Task { @MainActor [weak self] in self?.isCapturing = false }
             return
         }
 
-        let thumbUIImage = UIImage(data: processedJpegData)
         let effectiveFormat: PhotoSaveFormat = isVerifiedRaw ? saveFmt : .jpeg
         let stamp = Int(Date().timeIntervalSince1970)
+        let lutTag = chosenLUT?.name ?? "OFF"
 
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
-                Task { @MainActor in
-                    self.isCapturing = false
-                    self.showToast("Photo Permission Needed")
+                await MainActor.run { [weak self] in
+                    self?.isCapturing = false
+                    self?.showToast("Photo Permission Needed")
                 }
                 return
             }
 
-            Self.saveToPhotoLibrary(
+            let (success, savedTag) = await Self.saveToPhotoLibraryAsync(
                 effectiveFormat: effectiveFormat,
                 rawData: fileData,
                 jpegData: processedJpegData,
                 location: captureLoc,
                 stamp: stamp
-            ) { success, savedTag in
-                Task { @MainActor in
-                    self.isCapturing = false
-                    let lutTag = chosenLUT?.name ?? "Original"
-                    if success {
-                        self.showToast("✓ \(savedTag)")
-                        if let thumbUIImage {
-                            self.appendGalleryItem(CapturedPhotoSummary(
-                                previewImage: thumbUIImage,
-                                rawImageData: isVerifiedRaw ? fileData : processedJpegData,
-                                isVideo: false,
-                                formatLabel: savedTag,
-                                bayerBadge: isVerifiedRaw ? sensorCode : "YUV Standard",
-                                lutName: lutTag,
-                                resolutionText: resolutionText,
-                                locationText: locText,
-                                timestamp: Date()
-                            ))
-                        }
-                    } else {
-                        self.showToast("Save Failed")
+            )
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isCapturing = false
+                if success {
+                    self.showToast("✓ \(savedTag)")
+                    if let thumbUIImage = UIImage(data: processedJpegData) {
+                        self.appendGalleryItem(CapturedPhotoSummary(
+                            previewImage: thumbUIImage,
+                            rawImageData: isVerifiedRaw ? fileData : processedJpegData,
+                            isVideo: false,
+                            formatLabel: savedTag,
+                            bayerBadge: isVerifiedRaw ? sensorCode : "YUV Standard",
+                            lutName: lutTag,
+                            resolutionText: resolutionText,
+                            locationText: locText,
+                            timestamp: Date()
+                        ))
                     }
+                } else {
+                    self.showToast("Save Failed")
                 }
             }
         }
     }
 
-    private nonisolated static func saveToPhotoLibrary(
+    private nonisolated static func saveToPhotoLibraryAsync(
         effectiveFormat: PhotoSaveFormat,
         rawData: Data,
         jpegData: Data,
         location: CLLocation?,
-        stamp: Int,
-        completion: @escaping @Sendable (Bool, String) -> Void
-    ) {
-        PHPhotoLibrary.shared().performChanges({
-            let req = PHAssetCreationRequest.forAsset()
-            req.location = location
+        stamp: Int
+    ) async -> (Bool, String) {
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.location = location
 
-            switch effectiveFormat {
-            case .jpeg:
-                let jpgOpts = PHAssetResourceCreationOptions()
-                jpgOpts.uniformTypeIdentifier = "public.jpeg"
-                jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
-                req.addResource(with: .photo, data: jpegData, options: jpgOpts)
+                switch effectiveFormat {
+                case .jpeg:
+                    let jpgOpts = PHAssetResourceCreationOptions()
+                    jpgOpts.uniformTypeIdentifier = "public.jpeg"
+                    jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
+                    req.addResource(with: .photo, data: jpegData, options: jpgOpts)
 
-            case .dng:
-                let rawOpts = PHAssetResourceCreationOptions()
-                rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
-                rawOpts.originalFilename = "ZSC_\(stamp).DNG"
-                req.addResource(with: .photo, data: rawData, options: rawOpts)
+                case .dng:
+                    let rawOpts = PHAssetResourceCreationOptions()
+                    rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
+                    rawOpts.originalFilename = "ZSC_\(stamp).DNG"
+                    req.addResource(with: .photo, data: rawData, options: rawOpts)
 
-            case .rawPlusJpeg:
-                let jpgOpts = PHAssetResourceCreationOptions()
-                jpgOpts.uniformTypeIdentifier = "public.jpeg"
-                jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
-                req.addResource(with: .photo, data: jpegData, options: jpgOpts)
+                case .rawPlusJpeg:
+                    let jpgOpts = PHAssetResourceCreationOptions()
+                    jpgOpts.uniformTypeIdentifier = "public.jpeg"
+                    jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
+                    req.addResource(with: .photo, data: jpegData, options: jpgOpts)
 
-                let rawOpts = PHAssetResourceCreationOptions()
-                rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
-                rawOpts.originalFilename = "ZSC_\(stamp).DNG"
-                req.addResource(with: .alternatePhoto, data: rawData, options: rawOpts)
+                    let rawOpts = PHAssetResourceCreationOptions()
+                    rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
+                    rawOpts.originalFilename = "ZSC_\(stamp).DNG"
+                    req.addResource(with: .alternatePhoto, data: rawData, options: rawOpts)
+                }
             }
-        }) { success, _ in
-            if success {
-                completion(true, effectiveFormat.rawValue)
-            } else if effectiveFormat == .rawPlusJpeg {
-                PHPhotoLibrary.shared().performChanges({
+            return (true, effectiveFormat.rawValue)
+        } catch {
+            guard effectiveFormat == .rawPlusJpeg else {
+                return (false, effectiveFormat.rawValue)
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
                     let reqRaw = PHAssetCreationRequest.forAsset()
                     reqRaw.location = location
                     let rawOpts = PHAssetResourceCreationOptions()
@@ -1707,11 +1738,10 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                     let reqJpg = PHAssetCreationRequest.forAsset()
                     reqJpg.location = location
                     reqJpg.addResource(with: .photo, data: jpegData, options: nil)
-                }) { fallbackOK, _ in
-                    completion(fallbackOK, "DNG+JPG")
                 }
-            } else {
-                completion(false, effectiveFormat.rawValue)
+                return (true, "DNG+JPG")
+            } catch {
+                return (false, effectiveFormat.rawValue)
             }
         }
     }

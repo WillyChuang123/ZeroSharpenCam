@@ -4,7 +4,7 @@ import CoreImage
 import CoreLocation
 
 /// Metal 硬體加速即時 LUT 影片寫入器（僅於 videoQueue 單一序列佇列上呼叫，確保執行緒安全）
-final class LUTVideoWriter {
+final class LUTVideoWriter: @unchecked Sendable {
     let outputURL: URL
     private let writer: AVAssetWriter
     private let videoInput: AVAssetWriterInput
@@ -159,9 +159,8 @@ final class LUTVideoWriter {
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
         let finalURL = outputURL
-        let writerRef = writer
-        writerRef.finishWriting {
-            if writerRef.status == .completed {
+        writer.finishWriting { [self] in
+            if self.writer.status == .completed {
                 completion(finalURL)
             } else {
                 try? FileManager.default.removeItem(at: finalURL)

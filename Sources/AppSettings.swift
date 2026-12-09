@@ -4,7 +4,6 @@ import Photos
 import CoreLocation
 import UIKit
 
-// MARK: - 即時語言切換 (繁體中文 / English)
 enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     case zhHant = "zh-Hant"
     case english = "en"
@@ -19,7 +18,6 @@ enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - 觀景窗螢幕顯示方式 (自動全螢幕 vs 裁切顯示)
 enum ViewfinderDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case cropFit = "crop"
     case fullScreenFill = "fill"
@@ -36,7 +34,6 @@ enum ViewfinderDisplayMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - JPEG 壓縮品質設定
 enum JpegQualityOption: String, CaseIterable, Identifiable, Sendable {
     case standard = "0.85"
     case high = "0.96"
@@ -61,7 +58,6 @@ enum JpegQualityOption: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - 基本影片設定列舉 (供設定頁管理，並銜接錄影引擎)
 enum VideoResolutionOption: String, CaseIterable, Identifiable, Sendable {
     case uhd4K = "4K"
     case fhd1080p = "1080p"
@@ -92,7 +88,6 @@ enum VideoCodecOption: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - 權限狀態模型
 enum PermissionState: Sendable {
     case notDetermined
     case authorized
@@ -118,14 +113,12 @@ enum PermissionState: Sendable {
     }
 }
 
-// MARK: - 全域設定、即時定位與四項系統授權管理中心
 @MainActor
 final class AppSettingsStore: NSObject, ObservableObject {
     @AppStorage("appLanguage") var languageRaw: String = AppLanguage.zhHant.rawValue {
         didSet { objectWillChange.send() }
     }
 
-    // 基本相片設定
     @AppStorage("viewfinderDisplayMode") var displayModeRaw: String = ViewfinderDisplayMode.cropFit.rawValue {
         didSet { objectWillChange.send() }
     }
@@ -154,7 +147,6 @@ final class AppSettingsStore: NSObject, ObservableObject {
         didSet { objectWillChange.send() }
     }
 
-    // 基本影片設定
     @AppStorage("videoResolution") var videoResolutionRaw: String = VideoResolutionOption.uhd4K.rawValue {
         didSet { objectWillChange.send() }
     }
@@ -171,19 +163,18 @@ final class AppSettingsStore: NSObject, ObservableObject {
         didSet { objectWillChange.send() }
     }
 
-    // 系統四項授權即時狀態
     @Published var cameraPermission: PermissionState = .notDetermined
     @Published var photoPermission: PermissionState = .notDetermined
     @Published var locationPermission: PermissionState = .notDetermined
     @Published var microphonePermission: PermissionState = .notDetermined
 
-    // 即時位置資訊
     @Published var latestLocation: CLLocation? = nil
     @Published var liveLocationText: String = ""
 
     private let locationManager = CLLocationManager()
     private let geocoder = CLGeocoder()
     private var lastGeocodeTime: Date = .distantPast
+    private var foregroundObserverTask: Task<Void, Never>?
 
     var language: AppLanguage {
         get { AppLanguage(rawValue: languageRaw) ?? .zhHant }
@@ -222,26 +213,20 @@ final class AppSettingsStore: NSObject, ObservableObject {
         refreshAllPermissions()
         syncLocationTracking()
 
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshAllPermissions()
-                self?.syncLocationTracking()
+        foregroundObserverTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.willEnterForegroundNotification) {
+                guard let self else { break }
+                self.refreshAllPermissions()
+                self.syncLocationTracking()
             }
         }
     }
 
-    /// 雙語快速翻譯輔助函式
     func tr(_ zh: String, _ en: String) -> String {
         language == .zhHant ? zh : en
     }
 
-    // MARK: - 權限狀態檢查與請求
     func refreshAllPermissions() {
-        // 1. 相機
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .notDetermined: cameraPermission = .notDetermined
         case .authorized: cameraPermission = .authorized
@@ -249,7 +234,6 @@ final class AppSettingsStore: NSObject, ObservableObject {
         @unknown default: cameraPermission = .denied
         }
 
-        // 2. 相簿 (完整讀寫權限，供存檔、仿色讀取與後續內建編輯器使用)
         switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
         case .notDetermined: photoPermission = .notDetermined
         case .authorized: photoPermission = .authorized
@@ -258,7 +242,6 @@ final class AppSettingsStore: NSObject, ObservableObject {
         @unknown default: photoPermission = .denied
         }
 
-        // 3. 麥克風 (錄影收音)
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .notDetermined: microphonePermission = .notDetermined
         case .authorized: microphonePermission = .authorized
@@ -266,7 +249,6 @@ final class AppSettingsStore: NSObject, ObservableObject {
         @unknown default: microphonePermission = .denied
         }
 
-        // 4. 位置
         switch locationManager.authorizationStatus {
         case .notDetermined: locationPermission = .notDetermined
         case .authorizedAlways, .authorizedWhenInUse: locationPermission = .authorized
@@ -277,11 +259,10 @@ final class AppSettingsStore: NSObject, ObservableObject {
 
     func handleCameraPermissionTap(onGranted: (() -> Void)? = nil) {
         if cameraPermission == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                Task { @MainActor in
-                    self?.refreshAllPermissions()
-                    if granted { onGranted?() }
-                }
+            Task { @MainActor in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                self.refreshAllPermissions()
+                if granted { onGranted?() }
             }
         } else {
             openSystemAppSettings()
@@ -290,10 +271,9 @@ final class AppSettingsStore: NSObject, ObservableObject {
 
     func handlePhotoPermissionTap() {
         if photoPermission == .notDetermined {
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshAllPermissions()
-                }
+            Task { @MainActor in
+                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                self.refreshAllPermissions()
             }
         } else {
             openSystemAppSettings()
@@ -302,10 +282,9 @@ final class AppSettingsStore: NSObject, ObservableObject {
 
     func handleMicrophonePermissionTap() {
         if microphonePermission == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshAllPermissions()
-                }
+            Task { @MainActor in
+                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                self.refreshAllPermissions()
             }
         } else {
             openSystemAppSettings()
@@ -325,7 +304,6 @@ final class AppSettingsStore: NSObject, ObservableObject {
         UIApplication.shared.open(url)
     }
 
-    // MARK: - 即時位置追蹤管理
     func syncLocationTracking() {
         let needsLocation = showLiveLocation || embedLocationEXIF
         guard needsLocation else {
@@ -341,46 +319,50 @@ final class AppSettingsStore: NSObject, ObservableObject {
             locationManager.requestWhenInUseAuthorization()
         }
     }
+
+    private func handleUpdatedLocation(_ loc: CLLocation) {
+        latestLocation = loc
+        let lat = loc.coordinate.latitude
+        let lon = loc.coordinate.longitude
+        let coordStr = String(
+            format: "%.2f°%@, %.2f°%@",
+            abs(lat), lat >= 0 ? "N" : "S",
+            abs(lon), lon >= 0 ? "E" : "W"
+        )
+        if liveLocationText.isEmpty {
+            liveLocationText = coordStr
+        }
+
+        if Date().timeIntervalSince(lastGeocodeTime) > 25 {
+            lastGeocodeTime = Date()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let placemarks = try? await self.geocoder.reverseGeocodeLocation(loc),
+                   let place = placemarks.first {
+                    let area = place.locality ?? place.subAdministrativeArea ?? place.administrativeArea
+                    if let area, !area.isEmpty {
+                        self.liveLocationText = "\(area) · \(coordStr)"
+                    } else {
+                        self.liveLocationText = coordStr
+                    }
+                }
+            }
+        }
+    }
 }
 
 extension AppSettingsStore: CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        Task { @MainActor in
-            self.refreshAllPermissions()
-            self.syncLocationTracking()
+        Task { @MainActor [weak self] in
+            self?.refreshAllPermissions()
+            self?.syncLocationTracking()
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
-        Task { @MainActor in
-            self.latestLocation = loc
-            let lat = loc.coordinate.latitude
-            let lon = loc.coordinate.longitude
-            let coordStr = String(
-                format: "%.2f°%@, %.2f°%@",
-                abs(lat), lat >= 0 ? "N" : "S",
-                abs(lon), lon >= 0 ? "E" : "W"
-            )
-            if self.liveLocationText.isEmpty {
-                self.liveLocationText = coordStr
-            }
-
-            // 每 25 秒最多反向地理編碼一次行政區名稱，省電且避免超過系統頻率限制
-            if Date().timeIntervalSince(self.lastGeocodeTime) > 25 {
-                self.lastGeocodeTime = Date()
-                self.geocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
-                    guard let place = placemarks?.first else { return }
-                    let area = place.locality ?? place.subAdministrativeArea ?? place.administrativeArea
-                    Task { @MainActor in
-                        if let area, !area.isEmpty {
-                            self?.liveLocationText = "\(area) · \(coordStr)"
-                        } else {
-                            self?.liveLocationText = coordStr
-                        }
-                    }
-                }
-            }
+        Task { @MainActor [weak self] in
+            self?.handleUpdatedLocation(loc)
         }
     }
 }

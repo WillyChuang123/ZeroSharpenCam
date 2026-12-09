@@ -224,7 +224,8 @@ struct TutorialGuideView: View {
             Button {
                 UIPasteboard.general.string = scheme
                 copiedTag = scheme
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
                     if copiedTag == scheme { copiedTag = nil }
                 }
             } label: {

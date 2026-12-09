@@ -205,7 +205,8 @@ struct ContentView: View {
                             }
                             .onEnded { _ in
                                 evDragStart = nil
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 550_000_000)
                                     isDraggingViewfinderEV = false
                                 }
                             }
@@ -302,7 +303,7 @@ struct ContentView: View {
             if !isControlsHidden {
                 integratedGlassControlCapsule
                     .padding(.horizontal, 14)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(AnyTransition.opacity.combined(with: .move(edge: .top)))
             }
 
             if let toast = cam.toastMessage {
@@ -313,7 +314,7 @@ struct ContentView: View {
                     .background(.ultraThinMaterial)
                     .foregroundColor(.yellow)
                     .clipShape(Capsule())
-                    .transition(.opacity)
+                    .transition(AnyTransition.opacity)
             }
 
             Spacer(minLength: 0)
@@ -322,14 +323,14 @@ struct ContentView: View {
             if showFilterMenu && !isControlsHidden {
                 infiniteGradientLUTDialCard
                     .padding(.horizontal, 14)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomRight)))
+                    .transition(AnyTransition.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
             }
 
             // 4. 五大光學參數毛玻璃列
             if !isControlsHidden {
                 proOpticalGlassStrip
                     .padding(.horizontal, 14)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
             // 5. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
@@ -1263,7 +1264,9 @@ struct ContentView: View {
         withAnimation(.easeOut(duration: 0.15)) {
             showFocusBox = true
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (lock ? 2.2 : 1.2)) {
+        let waitNs: UInt64 = lock ? 2_200_000_000 : 1_200_000_000
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: waitNs)
             if !isDraggingViewfinderEV {
                 withAnimation(.easeOut(duration: 0.25)) {
                     showFocusBox = false

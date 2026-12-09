@@ -2,16 +2,16 @@ import SwiftUI
 import MetalKit
 import CoreImage
 
-final class MetalCameraRenderer: NSObject, MTKViewDelegate {
+final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private let ciContext: CIContext?
     private let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
 
-    private let frameLock = NSLock()
-    private var latestImage: CIImage?
-    private var targetPortraitRatio: CGFloat = 3.0 / 4.0
-    private var displayMode: ViewfinderDisplayMode = .cropFit
+    private nonisolated let frameLock = NSLock()
+    nonisolated(unsafe) private var latestImage: CIImage?
+    nonisolated(unsafe) private var targetPortraitRatio: CGFloat = 3.0 / 4.0
+    nonisolated(unsafe) private var displayMode: ViewfinderDisplayMode = .cropFit
     weak var mtkView: MTKView?
 
     override init() {
@@ -29,30 +29,30 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    func setTargetPortraitRatio(_ ratio: CGFloat) {
+    nonisolated func setTargetPortraitRatio(_ ratio: CGFloat) {
         frameLock.lock()
         targetPortraitRatio = ratio
         frameLock.unlock()
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             self?.mtkView?.setNeedsDisplay()
         }
     }
 
-    func setDisplayMode(_ mode: ViewfinderDisplayMode) {
+    nonisolated func setDisplayMode(_ mode: ViewfinderDisplayMode) {
         frameLock.lock()
         displayMode = mode
         frameLock.unlock()
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             self?.mtkView?.setNeedsDisplay()
         }
     }
 
-    func updateFrame(_ image: CIImage) {
+    nonisolated func updateFrame(_ image: CIImage) {
         frameLock.lock()
         latestImage = image
         frameLock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             self?.mtkView?.setNeedsDisplay()
         }
     }
@@ -80,7 +80,6 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
 
         switch mode {
         case .cropFit:
-            // 裁切顯示：先依拍攝比例精準裁切，再置中 Aspect-Fit 完整顯示實際成片邊界
             let cropped = Self.centerCrop(image: rawImage, portraitWidthToHeight: ratio)
             let ext = cropped.extent
             let scale = min(drawableSize.width / ext.width, drawableSize.height / ext.height)
@@ -90,7 +89,6 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
             composited = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).composited(over: blackBG)
 
         case .fullScreenFill:
-            // 自動全螢幕：滿版填滿整個螢幕 (Aspect-Fill)，由介面構圖框標示裁切範圍
             let ext = rawImage.extent
             let scale = max(drawableSize.width / ext.width, drawableSize.height / ext.height)
             let scaled = rawImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -111,7 +109,7 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate {
         commandBuffer.commit()
     }
 
-    static func centerCrop(image: CIImage, portraitWidthToHeight: CGFloat) -> CIImage {
+    nonisolated static func centerCrop(image: CIImage, portraitWidthToHeight: CGFloat) -> CIImage {
         let ext = image.extent
         guard ext.width > 0, ext.height > 0 else { return image }
 

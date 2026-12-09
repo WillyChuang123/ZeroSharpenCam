@@ -115,10 +115,9 @@ struct PhotoGalleryView: View {
 
         case .notDetermined:
             Button {
-                PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in
-                    Task { @MainActor in
-                        settings.refreshAllPermissions()
-                    }
+                Task { @MainActor in
+                    _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                    settings.refreshAllPermissions()
                 }
             } label: {
                 HStack(spacing: 4) {
