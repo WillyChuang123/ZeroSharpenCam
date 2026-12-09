@@ -5,10 +5,21 @@ import CoreLocation
 import ImageIO
 import Metal
 import Photos
+import UniformTypeIdentifiers
 import UIKit
+
+struct DetectedPhotoFormatInfo: Sendable {
+    let isTrueRaw: Bool
+    let formatLabel: String
+    let detailBadge: String
+}
 
 struct SendableCGImageBox: @unchecked Sendable {
     let cgImage: CGImage
+}
+
+private struct SendableCaptureDeviceBox: @unchecked Sendable {
+    let device: AVCaptureDevice
 }
 
 enum CameraCaptureMode: String, CaseIterable, Identifiable, Sendable {
@@ -148,6 +159,8 @@ struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
     let resolutionText: String
     let locationText: String?
     let timestamp: Date
+    var isImportedFromAlbum: Bool = false
+    var isTrueRaw: Bool = true
 }
 
 private struct PendingCaptureContext: Sendable {
@@ -252,6 +265,7 @@ final class CameraEngine: NSObject, ObservableObject {
     var activeVideoCodec: VideoCodecOption = .hevc
     var activeVideoStabilization: Bool = false
     var activeRecordAudio: Bool = true
+    var activeMirrorFrontPhoto: Bool = true
 
     // MARK: - 跨佇列硬體管線成員 (明確標註 nonisolated / nonisolated(unsafe) 以符合 Swift 6 嚴格並行檢查)
     nonisolated let renderer = MetalCameraRenderer()
@@ -267,6 +281,9 @@ final class CameraEngine: NSObject, ObservableObject {
     nonisolated(unsafe) private var currentDevice: AVCaptureDevice?
     nonisolated(unsafe) private var currentInput: AVCaptureDeviceInput?
     nonisolated(unsafe) private var audioDeviceInput: AVCaptureDeviceInput?
+    private var rotationCoordinatorStorage: AnyObject?
+    private var previewRotationObs: NSKeyValueObservation?
+    private var captureRotationObs: NSKeyValueObservation?
 
     private var frontLensOption: CameraLensOption?
     private var lastRearLens: CameraLensOption?
@@ -295,6 +312,13 @@ final class CameraEngine: NSObject, ObservableObject {
         LUTManager.purgeStaleTemporaryMediaFiles()
         self.availableLUTs = LUTManager.loadAllLUTs()
         self.renderer.setTargetPortraitRatio(aspectRatio.portraitWidthToHeight)
+        self.renderer.onPreviewLayerReady = { [weak self] in
+            Task { @MainActor [weak self] in
+                if let self, let dev = self.currentDevice {
+                    self.bindRotationCoordinator(for: dev)
+                }
+            }
+        }
         discoverHardwareLenses()
         checkPermissionsAndSetup()
     }
@@ -349,6 +373,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let fps = activeVideoFPS.rawValue
         let stab = activeVideoStabilization
         let wantAudio = activeRecordAudio
+        let mirrorPhoto = activeMirrorFrontPhoto
         let lens = currentLens
 
         sessionQueue.async { [weak self] in
@@ -404,10 +429,23 @@ final class CameraEngine: NSObject, ObservableObject {
                 }
             }
 
-            self.applyOrientationAndMirroring(position: lens.position, stabilization: mode == .video && stab)
+            self.applyMirroringAndStabilization(
+                position: lens.position,
+                stabilization: mode == .video && stab,
+                mirrorPhoto: mirrorPhoto
+            )
             self.session.commitConfiguration()
+            self.applyMirroringAndStabilization(
+                position: lens.position,
+                stabilization: mode == .video && stab,
+                mirrorPhoto: mirrorPhoto
+            )
 
             if let dev = self.currentDevice {
+                let devBox = SendableCaptureDeviceBox(device: dev)
+                Task { @MainActor [weak self] in
+                    self?.bindRotationCoordinator(for: devBox.device)
+                }
                 self.refreshDeviceCapabilities(device: dev, lens: lens)
             }
         }
@@ -535,6 +573,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func configureSession(with lens: CameraLensOption) {
+        let mirrorPhoto = activeMirrorFrontPhoto
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.session.beginConfiguration()
@@ -568,31 +607,105 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.session.addOutput(self.videoOutput)
             }
 
-            self.applyOrientationAndMirroring(position: lens.position, stabilization: false)
+            self.applyMirroringAndStabilization(
+                position: lens.position,
+                stabilization: false,
+                mirrorPhoto: mirrorPhoto
+            )
             self.session.commitConfiguration()
+            self.applyMirroringAndStabilization(
+                position: lens.position,
+                stabilization: false,
+                mirrorPhoto: mirrorPhoto
+            )
             self.session.startRunning()
 
+            let devBox = SendableCaptureDeviceBox(device: device)
+            Task { @MainActor [weak self] in
+                self?.bindRotationCoordinator(for: devBox.device)
+            }
             self.refreshDeviceCapabilities(device: device, lens: lens)
         }
     }
 
-    private nonisolated func applyOrientationAndMirroring(position: AVCaptureDevice.Position, stabilization: Bool) {
-        let shouldMirror = (position == .front)
-        for output in [videoOutput, photoOutput] as [AVCaptureOutput] {
-            guard let conn = output.connection(with: .video) else { continue }
-            if #available(iOS 17.0, *) {
-                if conn.isVideoRotationAngleSupported(90) {
-                    conn.videoRotationAngle = 90
-                }
-            } else if conn.isVideoOrientationSupported {
-                conn.videoOrientation = .portrait
+    private nonisolated func applyMirroringAndStabilization(
+        position: AVCaptureDevice.Position,
+        stabilization: Bool,
+        mirrorPhoto: Bool
+    ) {
+        let isFront = (position == .front)
+
+        if let videoConn = videoOutput.connection(with: .video) {
+            if videoConn.isVideoMirroringSupported {
+                videoConn.automaticallyAdjustsVideoMirroring = false
+                videoConn.isVideoMirrored = isFront
             }
-            if conn.isVideoMirroringSupported {
-                conn.automaticallyAdjustsVideoMirroring = false
-                conn.isVideoMirrored = shouldMirror
+            if videoConn.isVideoStabilizationSupported {
+                videoConn.preferredVideoStabilizationMode = stabilization ? .standard : .off
             }
-            if output === videoOutput && conn.isVideoStabilizationSupported {
-                conn.preferredVideoStabilizationMode = stabilization ? .standard : .off
+            if #unavailable(iOS 17.0), videoConn.isVideoOrientationSupported {
+                videoConn.videoOrientation = .portrait
+            }
+        }
+
+        if let photoConn = photoOutput.connection(with: .video) {
+            if photoConn.isVideoMirroringSupported {
+                photoConn.automaticallyAdjustsVideoMirroring = false
+                photoConn.isVideoMirrored = isFront && mirrorPhoto
+            }
+            if #unavailable(iOS 17.0), photoConn.isVideoOrientationSupported {
+                photoConn.videoOrientation = .portrait
+            }
+        }
+    }
+
+    /// 於 @MainActor 建立 AVCaptureDevice.RotationCoordinator（確保安全讀取 MTKView.layer 與視窗方向，並自動適配 iPhone 17 新型 0° 前鏡頭與傳統 90° 感光元件）
+    private func bindRotationCoordinator(for device: AVCaptureDevice) {
+        guard #available(iOS 17.0, *) else { return }
+        previewRotationObs?.invalidate()
+        captureRotationObs?.invalidate()
+
+        let layer = renderer.mtkView?.layer ?? renderer.previewLayer
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+        rotationCoordinatorStorage = coordinator
+
+        let hasLayer = (layer != nil)
+        let initialPreviewAngle = hasLayer
+            ? coordinator.videoRotationAngleForHorizonLevelPreview
+            : coordinator.videoRotationAngleForHorizonLevelCapture
+        let initialCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+
+        applyRotationAnglesOnSessionQueue(previewAngle: initialPreviewAngle, captureAngle: initialCaptureAngle)
+
+        if hasLayer {
+            previewRotationObs = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, change in
+                guard let angle = change.newValue else { return }
+                self?.applyRotationAnglesOnSessionQueue(previewAngle: angle, captureAngle: nil)
+            }
+        }
+
+        captureRotationObs = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            self?.applyRotationAnglesOnSessionQueue(
+                previewAngle: hasLayer ? nil : angle,
+                captureAngle: angle
+            )
+        }
+    }
+
+    private nonisolated func applyRotationAnglesOnSessionQueue(previewAngle: CGFloat?, captureAngle: CGFloat?) {
+        guard #available(iOS 17.0, *) else { return }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if let pAngle = previewAngle,
+               let videoConn = self.videoOutput.connection(with: .video),
+               videoConn.isVideoRotationAngleSupported(pAngle) {
+                videoConn.videoRotationAngle = pAngle
+            }
+            if let cAngle = captureAngle,
+               let photoConn = self.photoOutput.connection(with: .video),
+               photoConn.isVideoRotationAngleSupported(cAngle) {
+                photoConn.videoRotationAngle = cAngle
             }
         }
     }
@@ -661,6 +774,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
         let isPhotoMode = (captureMode == .photo)
         let stab = (!isPhotoMode && activeVideoStabilization)
+        let mirrorPhoto = activeMirrorFrontPhoto
 
         sessionQueue.async { [weak self] in
             guard let self,
@@ -684,9 +798,22 @@ final class CameraEngine: NSObject, ObservableObject {
                     self.photoOutput.isAppleProRAWEnabled = false
                 }
             }
-            self.applyOrientationAndMirroring(position: lens.position, stabilization: stab)
+            self.applyMirroringAndStabilization(
+                position: lens.position,
+                stabilization: stab,
+                mirrorPhoto: mirrorPhoto
+            )
             self.session.commitConfiguration()
+            self.applyMirroringAndStabilization(
+                position: lens.position,
+                stabilization: stab,
+                mirrorPhoto: mirrorPhoto
+            )
 
+            let devBox = SendableCaptureDeviceBox(device: newDevice)
+            Task { @MainActor [weak self] in
+                self?.bindRotationCoordinator(for: devBox.device)
+            }
             self.refreshDeviceCapabilities(device: newDevice, lens: lens)
         }
     }
@@ -953,6 +1080,14 @@ final class CameraEngine: NSObject, ObservableObject {
         availableLUTs.filter { $0.sourceKind == .customStyle }.count
     }
 
+    var oldestCustomStyleName: String? {
+        LUTManager.oldestCustomStyleMeta()?.name
+    }
+
+    var suggestedCustomStyleCode: String {
+        LUTManager.suggestedNextCustomStyleCode()
+    }
+
     func localizedLUTName(_ lut: LUTItem?, lang: AppLanguage) -> String {
         guard let lut else { return lang == .zhHant ? "原圖" : "OFF" }
         return lut.name
@@ -978,9 +1113,14 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    func addCustomStyle(_ image: UIImage, customName: String?, lang: AppLanguage) {
-        guard customStyleCount < LUTManager.maxCustomStyleCount else {
-            showToast(lang == .zhHant ? "自訂風格最多 3 組" : "Max 3 custom styles")
+    func addCustomStyle(
+        _ image: UIImage,
+        customName: String?,
+        allowOverwriteOldest: Bool = true,
+        lang: AppLanguage
+    ) {
+        if customStyleCount >= LUTManager.maxCustomStyleCount && !allowOverwriteOldest {
+            showToast(lang == .zhHant ? "自訂風格最多 \(LUTManager.maxCustomStyleCount) 組" : "Max \(LUTManager.maxCustomStyleCount) custom styles")
             return
         }
         guard let cg = image.cgImage else {
@@ -993,23 +1133,34 @@ final class CameraEngine: NSObject, ObservableObject {
 
         Task { @MainActor [weak self] in
             do {
-                let created = try await Task.detached(priority: .userInitiated) {
+                let result = try await Task.detached(priority: .userInitiated) {
                     try LUTManager.addCustomStyleFromCGImage(
                         cgBox.cgImage,
                         customName: customName,
+                        allowOverwriteOldest: allowOverwriteOldest,
                         lang: lang
                     )
                 }.value
 
                 guard let self else { return }
+                let created = result.item
                 self.availableLUTs = LUTManager.loadAllLUTs(lang: lang)
                 self.selectedLUT = self.availableLUTs.first(where: { $0.id == created.id }) ?? created
                 self.lutIntensity = 1.0
-                self.showToast(
-                    lang == .zhHant
-                        ? "✓ 已新增至原圖左方 [\(created.name)] (\(self.customStyleCount)/3)"
-                        : "✓ Added [\(created.name)] (\(self.customStyleCount)/3)"
-                )
+                let maxSlots = LUTManager.maxCustomStyleCount
+                if let overwritten = result.overwrittenName {
+                    self.showToast(
+                        lang == .zhHant
+                            ? "✓ 已覆蓋最舊 [\(overwritten)] → 新增 [\(created.name)] (\(self.customStyleCount)/\(maxSlots))"
+                            : "✓ Overwrote [\(overwritten)] → [\(created.name)] (\(self.customStyleCount)/\(maxSlots))"
+                    )
+                } else {
+                    self.showToast(
+                        lang == .zhHant
+                            ? "✓ 已新增至原圖左方 [\(created.name)] (\(self.customStyleCount)/\(maxSlots))"
+                            : "✓ Added [\(created.name)] (\(self.customStyleCount)/\(maxSlots))"
+                    )
+                }
             } catch {
                 self?.showToast(error.localizedDescription)
             }
@@ -1045,7 +1196,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     func importLibraryPhotoToGallery(data: Data, lang: AppLanguage) {
-        let isRaw = (CIRAWFilter(imageData: data, identifierHint: nil) != nil)
+        let detected = Self.detectImportedImageFormat(data: data, lang: lang)
         guard let uiImg = UIImage(data: data) else { return }
         let w = Int(uiImg.size.width * uiImg.scale)
         let h = Int(uiImg.size.height * uiImg.scale)
@@ -1053,14 +1204,80 @@ final class CameraEngine: NSObject, ObservableObject {
             previewImage: uiImg,
             rawImageData: data,
             isVideo: false,
-            formatLabel: isRaw ? "RAW" : "ALBUM",
-            bayerBadge: isRaw ? (lang == .zhHant ? "相簿載入 RAW 原檔" : "Imported RAW") : (lang == .zhHant ? "相簿載入相片" : "Imported Photo"),
+            formatLabel: detected.formatLabel,
+            bayerBadge: detected.detailBadge,
             lutName: lang == .zhHant ? "原圖" : "OFF",
             resolutionText: "\(w)×\(h)",
             locationText: nil,
-            timestamp: Date()
+            timestamp: Date(),
+            isImportedFromAlbum: true,
+            isTrueRaw: detected.isTrueRaw
         )
         appendGalleryItem(item)
+    }
+
+    nonisolated static func detectImportedImageFormat(data: Data, lang: AppLanguage) -> DetectedPhotoFormatInfo {
+        if let imgSource = CGImageSourceCreateWithData(data as CFData, nil),
+           let utiCF = CGImageSourceGetType(imgSource) {
+            let utiString = (utiCF as String).lowercased()
+            let utType = UTType(utiCF as String)
+
+            if utType?.conforms(to: .jpeg) == true || utiString.contains("jpeg") || utiString.contains("jpg") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: false,
+                    formatLabel: "JPG",
+                    detailBadge: lang == .zhHant ? "相簿載入 JPEG 相片" : "Imported JPEG Photo"
+                )
+            }
+            if utType?.conforms(to: .heic) == true || utType?.conforms(to: .heif) == true || utiString.contains("heic") || utiString.contains("heif") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: false,
+                    formatLabel: "HEIC",
+                    detailBadge: lang == .zhHant ? "相簿載入 HEIC 相片" : "Imported HEIC Photo"
+                )
+            }
+            if utType?.conforms(to: .png) == true || utiString.contains("png") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: false,
+                    formatLabel: "PNG",
+                    detailBadge: lang == .zhHant ? "相簿載入 PNG 相片" : "Imported PNG Photo"
+                )
+            }
+            if utType?.conforms(to: .webP) == true || utiString.contains("webp") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: false,
+                    formatLabel: "WEBP",
+                    detailBadge: lang == .zhHant ? "相簿載入 WebP 相片" : "Imported WebP Photo"
+                )
+            }
+            if utiString.contains("adobe.raw") || utiString.contains("dng") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: true,
+                    formatLabel: "DNG",
+                    detailBadge: lang == .zhHant ? "相簿載入 DNG 底片" : "Imported DNG RAW"
+                )
+            }
+            if utType?.conforms(to: .rawImage) == true || utiString.contains("raw") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: true,
+                    formatLabel: "RAW",
+                    detailBadge: lang == .zhHant ? "相簿載入 RAW 原檔" : "Imported Camera RAW"
+                )
+            }
+            if utType?.conforms(to: .tiff) == true || utiString.contains("tiff") {
+                return DetectedPhotoFormatInfo(
+                    isTrueRaw: false,
+                    formatLabel: "TIFF",
+                    detailBadge: lang == .zhHant ? "相簿載入 TIFF 相片" : "Imported TIFF Photo"
+                )
+            }
+        }
+
+        return DetectedPhotoFormatInfo(
+            isTrueRaw: false,
+            formatLabel: "JPG",
+            detailBadge: lang == .zhHant ? "相簿載入相片" : "Imported Photo"
+        )
     }
 
     // MARK: - 快門 / 錄影主按鈕觸發

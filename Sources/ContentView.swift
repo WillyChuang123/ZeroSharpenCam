@@ -25,16 +25,21 @@ struct ContentView: View {
     @State private var isScrubbingLUTIntensity = false
     @State private var lutDragAnchor: Float? = nil
 
-    // 無限循環漸層 LUT 捲軸狀態
+    // 無限循環漸層 LUT 捲軸狀態（以手勢起點索引錨點精準計算格數，徹底杜絕 120Hz 連續跳格）
     @State private var wheelDragOffsetX: CGFloat = 0
+    @State private var wheelDragStartIdx: Int? = nil
+    @State private var wheelConsumedSteps: Int = 0
 
-    // 匯入 .cube 與最左側新增自訂風格（上限 3 組，新增於原圖左方）
+    // 匯入 .cube 與最左側新增自訂風格（上限 5 組，滿額可自動覆蓋最舊或手動刪除）
     @State private var showCubeFileImporter = false
     @State private var newStylePhotoItem: PhotosPickerItem? = nil
+    @State private var showOverwriteConfirmAlert = false
+    @State private var showOverwritePhotoPicker = false
     @State private var pendingStylePhoto: UIImage? = nil
     @State private var showStyleNamingAlert = false
     @State private var styleNameDraft: String = ""
     @State private var renamingStyleTarget: LUTItem? = nil
+    @State private var deletingStyleTarget: LUTItem? = nil
 
     private let shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
     private let tickHaptic = UISelectionFeedbackGenerator()
@@ -47,7 +52,7 @@ struct ContentView: View {
         return types
     }
 
-    /// 環狀無限捲軸項目：index 0 為 nil (原圖/OFF)，右方為 3 字母底片與系統濾鏡，末端（即環狀 index -1 原圖正左方！）為最多 3 組自訂風格
+    /// 環狀無限捲軸項目：index 0 為 nil (原圖/OFF)，右方為 3 字母底片與系統濾鏡，末端（即環狀 index -1 原圖正左方！）為最多 5 組自訂風格
     private var circularLUTRing: [LUTItem?] {
         [nil] + cam.availableLUTs
     }
@@ -94,21 +99,69 @@ struct ContentView: View {
                 cam.importCubeLUT(from: first, lang: settings.language)
             }
         }
+        .photosPicker(
+            isPresented: $showOverwritePhotoPicker,
+            selection: $newStylePhotoItem,
+            matching: .images
+        )
         .task(id: newStylePhotoItem) {
             guard let item = newStylePhotoItem else { return }
             if let data = try? await item.loadTransferable(type: Data.self),
                let uiImg = UIImage(data: data) {
                 pendingStylePhoto = uiImg
                 renamingStyleTarget = nil
-                styleNameDraft = "C0\(cam.customStyleCount + 1)"
+                styleNameDraft = cam.suggestedCustomStyleCode
                 showStyleNamingAlert = true
             }
             newStylePhotoItem = nil
         }
         .alert(
+            settings.tr(
+                "自訂風格已達 \(LUTManager.maxCustomStyleCount) 組上限",
+                "Custom Styles Full (\(LUTManager.maxCustomStyleCount)/\(LUTManager.maxCustomStyleCount))"
+            ),
+            isPresented: $showOverwriteConfirmAlert
+        ) {
+            Button(settings.tr("取消", "Cancel"), role: .cancel) {}
+            Button(settings.tr("選擇照片並覆蓋最舊", "Pick Photo & Overwrite Oldest")) {
+                showOverwritePhotoPicker = true
+            }
+        } message: {
+            let oldest = cam.oldestCustomStyleName ?? "C01"
+            Text(settings.tr(
+                "繼續新增將會依上傳先後順序，自動覆蓋最早建立的風格「\(oldest)」；您也可以選取任一自訂風格後點擊右上角「刪除」手動移除。",
+                "Adding a new photo will automatically overwrite the earliest style \"\(oldest)\" in upload order, or you can select any custom style and tap Delete."
+            ))
+        }
+        .alert(
+            settings.tr("刪除此風格？", "Delete Style?"),
+            isPresented: Binding(
+                get: { deletingStyleTarget != nil },
+                set: { if !$0 { deletingStyleTarget = nil } }
+            )
+        ) {
+            Button(settings.tr("取消", "Cancel"), role: .cancel) {
+                deletingStyleTarget = nil
+            }
+            Button(settings.tr("刪除", "Delete"), role: .destructive) {
+                if let target = deletingStyleTarget {
+                    cam.removeLUT(target, lang: settings.language)
+                }
+                deletingStyleTarget = nil
+            }
+        } message: {
+            let targetName = deletingStyleTarget?.name ?? ""
+            Text(settings.tr(
+                "確定要刪除自訂濾鏡「\(targetName)」嗎？刪除後即釋出名額。",
+                "Remove custom LUT \"\(targetName)\" and free up its slot?"
+            ))
+        }
+        .alert(
             renamingStyleTarget != nil
                 ? settings.tr("重新命名自訂風格", "Rename Custom Style")
-                : settings.tr("新增自訂風格 (\(cam.customStyleCount + 1)/3)", "New Custom Style (\(cam.customStyleCount + 1)/3)"),
+                : (cam.customStyleCount >= LUTManager.maxCustomStyleCount
+                    ? settings.tr("覆蓋最舊風格 (\(LUTManager.maxCustomStyleCount)/\(LUTManager.maxCustomStyleCount))", "Overwrite Oldest (\(LUTManager.maxCustomStyleCount)/\(LUTManager.maxCustomStyleCount))")
+                    : settings.tr("新增自訂風格 (\(cam.customStyleCount + 1)/\(LUTManager.maxCustomStyleCount))", "New Custom Style (\(cam.customStyleCount + 1)/\(LUTManager.maxCustomStyleCount))")),
             isPresented: $showStyleNamingAlert
         ) {
             TextField(settings.tr("輸入簡短代號或名稱（可留預設）", "Short code or name"), text: $styleNameDraft)
@@ -121,15 +174,28 @@ struct ContentView: View {
                     cam.renameCustomStyle(target, newName: styleNameDraft, lang: settings.language)
                     renamingStyleTarget = nil
                 } else if let img = pendingStylePhoto {
-                    cam.addCustomStyle(img, customName: styleNameDraft, lang: settings.language)
+                    cam.addCustomStyle(
+                        img,
+                        customName: styleNameDraft,
+                        allowOverwriteOldest: true,
+                        lang: settings.language
+                    )
                     pendingStylePhoto = nil
                 }
             }
         } message: {
-            Text(settings.tr(
-                "最多可新增 3 組自訂風格，儲存後會自動排列在「原圖」左方。",
-                "Up to 3 custom styles can be saved directly to the left of Original."
-            ))
+            if renamingStyleTarget == nil && cam.customStyleCount >= LUTManager.maxCustomStyleCount {
+                let oldest = cam.oldestCustomStyleName ?? "C01"
+                Text(settings.tr(
+                    "儲存後將自動覆蓋最早建立的「\(oldest)」，並將新風格排在「原圖」正左方。",
+                    "Saving will replace the earliest style \"\(oldest)\" and place the new style left of Original."
+                ))
+            } else {
+                Text(settings.tr(
+                    "最多可儲存 \(LUTManager.maxCustomStyleCount) 組自訂風格（滿額後將依先後順序覆蓋最舊風格），儲存後自動排列在「原圖」左方。",
+                    "Up to \(LUTManager.maxCustomStyleCount) custom styles can be saved (FIFO overwrite when full), placed directly left of Original."
+                ))
+            }
         }
         .sheet(isPresented: $showSettingsSheet) {
             SettingsView(settings: settings, cam: cam)
@@ -149,6 +215,7 @@ struct ContentView: View {
         cam.activeVideoCodec = settings.videoCodec
         cam.activeVideoStabilization = settings.videoStabilization
         cam.activeRecordAudio = settings.recordAudio
+        cam.activeMirrorFrontPhoto = settings.mirrorFrontPhoto
     }
 
     private func fireTickHaptic() {
@@ -594,6 +661,7 @@ struct ContentView: View {
         let count = max(1, ring.count)
         let centerIdx = currentRingIndex
         let itemStep: CGFloat = 58.0
+        let dragStepPoints: CGFloat = 52.0
 
         return VStack(spacing: 8) {
             // 標題與自訂風格管理小列
@@ -607,15 +675,20 @@ struct ContentView: View {
                     Text(settings.tr("左右滑選 · 長按上下調強度", "Swipe L/R · Hold U/D strength"))
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.65))
+                        .lineLimit(1)
                 } else {
-                    Text(settings.tr("左右無限滑動選取 LUT（自訂風格位於原圖左方，上限 3 組）", "Infinite dial · Custom styles sit left of OFF (max 3)"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.white.opacity(0.7))
+                    Text(settings.tr(
+                        "左右滑選 LUT（自訂風格位於原圖左方，上限 \(LUTManager.maxCustomStyleCount) 組）",
+                        "Infinite dial · Custom styles left of OFF (max \(LUTManager.maxCustomStyleCount))"
+                    ))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.white.opacity(0.7))
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 2)
 
-                // 若目前選中自訂風格或外部 .cube，提供改名與移除按鈕
+                // 若目前選中自訂風格或外部 .cube，提供醒目的改名與「刪除」膠囊按鈕
                 if let sel = cam.selectedLUT, sel.isRemovable {
                     if sel.sourceKind == .customStyle {
                         Button {
@@ -625,7 +698,7 @@ struct ContentView: View {
                         } label: {
                             Image(systemName: "pencil")
                                 .symbolRenderingMode(.monochrome)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .padding(5)
                                 .background(Color.white.opacity(0.12))
                                 .foregroundColor(.yellow)
@@ -634,15 +707,20 @@ struct ContentView: View {
                     }
 
                     Button {
-                        cam.removeLUT(sel, lang: settings.language)
+                        fireTickHaptic()
+                        deletingStyleTarget = sel
                     } label: {
-                        Image(systemName: "trash")
-                            .symbolRenderingMode(.monochrome)
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(5)
-                            .background(Color.white.opacity(0.12))
-                            .foregroundColor(.red.opacity(0.9))
-                            .clipShape(Circle())
+                        HStack(spacing: 3) {
+                            Image(systemName: "trash")
+                                .symbolRenderingMode(.monochrome)
+                            Text(settings.tr("刪除", "Del"))
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.2))
+                        .foregroundColor(.red.opacity(0.95))
+                        .clipShape(Capsule())
                     }
                 }
 
@@ -659,7 +737,7 @@ struct ContentView: View {
                 }
             }
 
-            // 下排：[最左邊 + 新增自訂風格按鈕 (x/3)] + [無限循環漸層切換捲軸]
+            // 下排：[最左邊 + 新增自訂風格按鈕 (x/5)] + [無限循環漸層切換捲軸]
             HStack(spacing: 8) {
                 leftAddCustomStyleButton
 
@@ -727,36 +805,51 @@ struct ContentView: View {
                             endPoint: .trailing
                         )
                     )
-                    // 水平滑動：無限循環切換 LUT
+                    // 水平滑動：以起點錨點索引精準對映位移，每滑動 54pt 切換 1 格，絕不因高更新率連續暴衝
                     .gesture(
-                        DragGesture(minimumDistance: 6)
+                        DragGesture(minimumDistance: 10)
                             .onChanged { val in
                                 guard !isScrubbingLUTIntensity else { return }
-                                var dx = val.translation.width
-                                var idx = centerIdx
-                                while dx <= -itemStep * 0.65 {
-                                    idx = (idx + 1) % count
-                                    dx += itemStep
-                                    cam.selectedLUT = ring[idx]
+                                if wheelDragStartIdx == nil {
+                                    wheelDragStartIdx = centerIdx
+                                    wheelConsumedSteps = 0
+                                }
+                                let anchorIdx = wheelDragStartIdx ?? centerIdx
+                                let stepOffset = Int((-val.translation.width) / dragStepPoints)
+
+                                if stepOffset != wheelConsumedSteps {
+                                    wheelConsumedSteps = stepOffset
+                                    let targetIdx = ((anchorIdx + stepOffset) % count + count) % count
+                                    cam.selectedLUT = ring[targetIdx]
                                     fireTickHaptic()
                                 }
-                                while dx >= itemStep * 0.65 {
-                                    idx = (idx - 1 + count) % count
-                                    dx -= itemStep
-                                    cam.selectedLUT = ring[idx]
-                                    fireTickHaptic()
-                                }
-                                wheelDragOffsetX = dx * 0.55
+
+                                let remainder = val.translation.width + CGFloat(stepOffset) * dragStepPoints
+                                wheelDragOffsetX = remainder * 0.58
                             }
-                            .onEnded { _ in
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+                            .onEnded { val in
+                                let anchorIdx = wheelDragStartIdx ?? centerIdx
+                                if wheelConsumedSteps == 0 && !isScrubbingLUTIntensity {
+                                    if val.translation.width <= -24 {
+                                        let nextIdx = (anchorIdx + 1) % count
+                                        cam.selectedLUT = ring[nextIdx]
+                                        fireTickHaptic()
+                                    } else if val.translation.width >= 24 {
+                                        let prevIdx = (anchorIdx - 1 + count) % count
+                                        cam.selectedLUT = ring[prevIdx]
+                                        fireTickHaptic()
+                                    }
+                                }
+                                wheelDragStartIdx = nil
+                                wheelConsumedSteps = 0
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                                     wheelDragOffsetX = 0
                                 }
                             }
                     )
                     // 長按中心選定項目後上下滑動：直接微調 0~100% 濾鏡強度
                     .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.22)
+                        LongPressGesture(minimumDuration: 0.24)
                             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
                             .onChanged { state in
                                 guard cam.selectedLUT != nil else { return }
@@ -766,6 +859,8 @@ struct ContentView: View {
                                         isScrubbingLUTIntensity = true
                                         lutDragAnchor = cam.lutIntensity
                                         wheelDragOffsetX = 0
+                                        wheelDragStartIdx = nil
+                                        wheelConsumedSteps = 0
                                         fireImpactHaptic()
                                     }
                                 case .second(true, let drag?):
@@ -802,13 +897,14 @@ struct ContentView: View {
     @ViewBuilder
     private var leftAddCustomStyleButton: some View {
         let count = cam.customStyleCount
-        if count < LUTManager.maxCustomStyleCount {
+        let maxSlots = LUTManager.maxCustomStyleCount
+        if count < maxSlots {
             PhotosPicker(selection: $newStylePhotoItem, matching: .images) {
                 VStack(spacing: 1) {
                     Image(systemName: "plus")
                         .symbolRenderingMode(.monochrome)
                         .font(.system(size: 12, weight: .bold))
-                    Text("\(count)/3")
+                    Text("\(count)/\(maxSlots)")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                 }
                 .frame(width: 40, height: 38)
@@ -823,19 +919,23 @@ struct ContentView: View {
         } else {
             Button {
                 fireTickHaptic()
-                cam.showToast(settings.tr("最多儲存 3 組自訂風格（可先移除舊風格）", "Max 3 custom styles reached"))
+                showOverwriteConfirmAlert = true
             } label: {
                 VStack(spacing: 1) {
-                    Image(systemName: "plus")
+                    Image(systemName: "arrow.triangle.2.circlepath")
                         .symbolRenderingMode(.monochrome)
-                        .font(.system(size: 12, weight: .bold))
-                    Text("3/3")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("\(maxSlots)/\(maxSlots)")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                 }
                 .frame(width: 40, height: 38)
-                .background(Color.white.opacity(0.06))
-                .foregroundColor(.white.opacity(0.4))
+                .background(Color.yellow.opacity(0.14))
+                .foregroundColor(.yellow)
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(Color.yellow.opacity(0.4), lineWidth: 0.7)
+                )
             }
         }
     }

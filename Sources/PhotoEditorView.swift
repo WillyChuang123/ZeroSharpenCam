@@ -279,17 +279,16 @@ struct PhotoEditorView: View {
                                     }
 
                                     Button {
-                                        if cam.customStyleCount >= LUTManager.maxCustomStyleCount {
-                                            showTemporaryBanner(settings.tr("自訂風格最多 3 組", "Max 3 Custom Styles"))
-                                        } else {
-                                            slotNameDraft = "C0\(cam.customStyleCount + 1)"
-                                            showSlotNamingAlert = true
-                                        }
+                                        slotNameDraft = cam.suggestedCustomStyleCode
+                                        showSlotNamingAlert = true
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: "bookmark")
                                                 .symbolRenderingMode(.monochrome)
-                                            Text(settings.tr("存為風格 (\(cam.customStyleCount)/3)", "Save Style (\(cam.customStyleCount)/3)"))
+                                            Text(settings.tr(
+                                                "存為風格 (\(cam.customStyleCount)/\(LUTManager.maxCustomStyleCount))",
+                                                "Save Style (\(cam.customStyleCount)/\(LUTManager.maxCustomStyleCount))"
+                                            ))
                                         }
                                         .font(.system(size: 10, weight: .bold))
                                         .padding(.horizontal, 10)
@@ -382,17 +381,42 @@ struct PhotoEditorView: View {
                     .disabled(fullSourceCI == nil || isSaving)
                 }
             }
-            .alert(settings.tr("新增自訂風格 (\(cam.customStyleCount + 1)/3)", "New Custom Style (\(cam.customStyleCount + 1)/3)"), isPresented: $showSlotNamingAlert) {
+            .alert(
+                cam.customStyleCount >= LUTManager.maxCustomStyleCount
+                    ? settings.tr("自訂風格已滿 (\(LUTManager.maxCustomStyleCount)/\(LUTManager.maxCustomStyleCount)) · 自動覆蓋最舊", "Styles Full (\(LUTManager.maxCustomStyleCount)/\(LUTManager.maxCustomStyleCount)) · Overwrite Oldest")
+                    : settings.tr("新增自訂風格 (\(cam.customStyleCount + 1)/\(LUTManager.maxCustomStyleCount))", "New Custom Style (\(cam.customStyleCount + 1)/\(LUTManager.maxCustomStyleCount))"),
+                isPresented: $showSlotNamingAlert
+            ) {
                 TextField(settings.tr("輸入 3~6 字名稱（可留預設）", "Short code/name (optional)"), text: $slotNameDraft)
                 Button(settings.tr("取消", "Cancel"), role: .cancel) {}
-                Button(settings.tr("儲存", "Save")) {
+                Button(
+                    cam.customStyleCount >= LUTManager.maxCustomStyleCount
+                        ? settings.tr("覆蓋最舊並儲存", "Overwrite & Save")
+                        : settings.tr("儲存", "Save")
+                ) {
                     if let srcUI = renderedPreview ?? originalPreview {
-                        cam.addCustomStyle(srcUI, customName: slotNameDraft, lang: settings.language)
-                        showTemporaryBanner(settings.tr("✓ 已新增至原圖左方", "✓ Added left of OFF"))
+                        cam.addCustomStyle(
+                            srcUI,
+                            customName: slotNameDraft,
+                            allowOverwriteOldest: true,
+                            lang: settings.language
+                        )
+                        showTemporaryBanner(settings.tr("✓ 已儲存至原圖左方", "✓ Saved left of OFF"))
                     }
                 }
             } message: {
-                Text(settings.tr("最多可儲存 3 組自訂風格，新增後會自動出現在相機「原圖」左方。", "Up to 3 custom styles can be saved, appearing directly left of Original."))
+                if cam.customStyleCount >= LUTManager.maxCustomStyleCount {
+                    let oldest = cam.oldestCustomStyleName ?? "C01"
+                    Text(settings.tr(
+                        "目前已達 \(LUTManager.maxCustomStyleCount) 組上限，繼續儲存將依上傳先後順序自動覆蓋最早建立的「\(oldest)」。",
+                        "Maximum \(LUTManager.maxCustomStyleCount) styles reached. Saving will automatically overwrite the earliest style \"\(oldest)\"."
+                    ))
+                } else {
+                    Text(settings.tr(
+                        "最多可儲存 \(LUTManager.maxCustomStyleCount) 組自訂風格（滿額後將依先後順序覆蓋最舊風格），新增後自動排在「原圖」左方。",
+                        "Up to \(LUTManager.maxCustomStyleCount) custom styles can be saved (FIFO overwrite when full), placed directly left of Original."
+                    ))
+                }
             }
             .onAppear {
                 loadInitialSourceIfNeeded()
@@ -458,7 +482,7 @@ struct PhotoEditorView: View {
 
     private var lutAndSystemFilterControls: some View {
         VStack(spacing: 10) {
-            if params.selectedLUT != nil {
+            if let activeLUT = params.selectedLUT {
                 HStack(spacing: 10) {
                     Text(settings.tr("濾鏡強度", "Strength"))
                         .font(.system(size: 11, weight: .medium))
@@ -472,6 +496,22 @@ struct PhotoEditorView: View {
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(.yellow)
                         .frame(width: 40, alignment: .trailing)
+
+                    if activeLUT.isRemovable {
+                        Button(role: .destructive) {
+                            params.selectedLUT = nil
+                            cam.removeLUT(activeLUT, lang: settings.language)
+                            updatePreviewImage()
+                        } label: {
+                            Image(systemName: "trash")
+                                .symbolRenderingMode(.monochrome)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.red)
+                                .padding(6)
+                                .background(Color.white.opacity(0.12))
+                                .clipShape(Circle())
+                        }
+                    }
                 }
             }
 
@@ -681,7 +721,9 @@ struct PhotoEditorView: View {
 
     private func loadFromImageData(_ data: Data) {
         params = PhotoEditParameters()
-        if let rawFilter = CIRAWFilter(imageData: data, identifierHint: nil),
+        let detected = CameraEngine.detectImportedImageFormat(data: data, lang: settings.language)
+        if detected.isTrueRaw,
+           let rawFilter = CIRAWFilter(imageData: data, identifierHint: nil),
            let rawOut = ({
                rawFilter.sharpnessAmount = 0.0
                rawFilter.luminanceNoiseReductionAmount = 0.0

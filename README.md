@@ -18,7 +18,7 @@
 - **Infinite Gradient 3D LUT Dial + Photo Color Match Styles**
   - Built-in concise 3-letter film & optical stock codes (`NEG` Classic Neg, `GLD` Warm Gold, `AIR` Airy Cyan, `MNO` Silver Mono, plus `CHR` / `FDE` / `INS` / `PRC` / `TRF` / `NOR` / `TNL`) to keep the top telemetry bar crisp and fixed-width.
   - **Infinite Wrap-Around Gradient Carousel**: Seamless circular loop with edge gradient fade-outs; swipe left/right to select a LUT, then **press-and-hold + drag vertically** to scrub `0%–100%` filter intensity.
-  - **Custom Style Extraction (Up to 3 Styles)**: Tap `+` on the far left of the dial and pick any reference photo from your album to automatically extract its color cast and tonal curve in perceptual Oklab space into a 3D LUT — placed directly to the left of Original (`OFF`).
+  - **Custom Style Extraction (Up to 5 Styles, Delete or FIFO Overwrite)**: Tap `+` on the far left of the dial and pick any reference photo from your album to automatically extract its color cast and tonal curve in perceptual Oklab space into a 3D LUT — placed directly to the left of Original (`OFF`). Custom styles can be deleted or renamed anytime, and when all 5 slots are full, adding a new photo prompts to automatically overwrite the oldest style in upload order.
 - **Fixed-Canvas Frosted-Glass Viewfinder & Tactile Pro Controls**
   - The base Metal viewfinder stays locked at full-screen geometry with zero resizing or layout jumps when menus open or close; includes one-tap Clean View (`👁`) for unobstructed framing and instant **English / 繁體中文** switching.
   - Auto-discovers all physical rear lenses (single-tap focal length cycling) and supports press-and-hold vertical scrubbing for **Aperture (with variable-aperture hardware reservation), Shutter, ISO, White Balance, and Manual Focus** (single-tap to reset to `AUTO`).
@@ -92,7 +92,7 @@ ZeroSharpenCam is engineered strictly around **Privacy by Design** and 100% loca
 - **無限循環漸層 LUT 轉盤 ＋ 照片自動提取自訂風格**
   - 內建精簡三字母底片與系統光學代號（`NEG` 經典負片、`GLD` 暖調金裝、`AIR` 清透日系、`MNO` 銀鹽黑白，以及 `CHR` / `FDE` / `INS` / `PRC` / `TRF` / `NOR` / `TNL`），讓頂部規格欄始終俐落對齊。
   - **無限循環漸層捲軸**：首尾無縫相接並帶左右漸層淡出視覺；左右滑動即時切換濾鏡，**選定後長按上下滑動**即可無段微調 `0%–100%` 濾鏡強度。
-  - **自訂風格提取（上限 3 組）**：點擊轉盤最左側 `+` 從相簿挑任一張參考照片，自動以 Oklab 感知色彩空間提取色偏與曲線生成 3D LUT，並自動排列於「原圖 (`OFF`)」左方。
+  - **自訂風格提取（上限 5 組，支援手動刪除與滿額自動依序覆蓋）**：點擊轉盤最左側 `+` 從相簿挑任一張參考照片，自動以 Oklab 感知色彩空間提取色偏與曲線生成 3D LUT，並自動排列於「原圖 (`OFF`)」左方；選取任一自訂風格可隨時點選「刪除」或改名，滿 5 組時繼續新增會提示並依上傳先後順序自動覆蓋最舊的一組。
 - **固定不跳動毛玻璃觀景窗 & 專業光學手勢**
   - 底層 Metal 觀景窗鎖定全螢幕尺寸，開關任何選單皆零縮放跳動；支援一鍵隱藏介面 (`👁`) 淨空構圖，以及繁體中文／English 瞬間切換。
   - 自動偵測全機型實體鏡頭（單點循環切換焦段），支援 **光圈（預留可變光圈架構）、快門、ISO、白平衡、手動對焦** 長按上下滑動微調、單點回 `AUTO`。

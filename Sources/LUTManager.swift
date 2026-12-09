@@ -111,7 +111,7 @@ struct LUTItem: Identifiable, Hashable, Sendable {
 }
 
 enum LUTManager {
-    static let maxCustomStyleCount = 3
+    static let maxCustomStyleCount = 5
     private static let maxAllowedCubeFileBytes = 12 * 1024 * 1024
     private static let maxAllowedCubeDimension = 65
     private static let customMetaDefaultsKey = "zsc_custom_styles_meta_v2"
@@ -147,6 +147,23 @@ enum LUTManager {
 
     static func customStyleCount() -> Int {
         loadCustomStyleMetas().count
+    }
+
+    static func oldestCustomStyleMeta() -> CustomStyleMeta? {
+        loadCustomStyleMetas().first
+    }
+
+    static func suggestedNextCustomStyleCode() -> String {
+        let metas = loadCustomStyleMetas()
+        let activeMetas = metas.count >= maxCustomStyleCount ? Array(metas.dropFirst()) : metas
+        let used = Set(activeMetas.map { $0.name.uppercased() })
+        for idx in 1...maxCustomStyleCount {
+            let candidate = String(format: "C%02d", idx)
+            if !used.contains(candidate) {
+                return candidate
+            }
+        }
+        return String(format: "C%02d", min(maxCustomStyleCount, activeMetas.count + 1))
     }
 
     static func purgeStaleTemporaryMediaFiles() {
@@ -197,7 +214,7 @@ enum LUTManager {
             items.append(contentsOf: extra)
         }
 
-        // 5. 自訂風格（最多 3 組）：置於環狀陣列末端，使最新增加的自訂風格直接出現在「原圖」正左方 (-1, -2, -3)
+        // 5. 自訂風格（最多 5 組）：置於環狀陣列末端，使最新增加的自訂風格直接出現在「原圖」正左方 (-1..-5)
         let customItems: [LUTItem] = metas.compactMap { meta in
             let url = userLUTDirectory.appendingPathComponent(meta.filename)
             return parseCubeFile(
@@ -212,31 +229,38 @@ enum LUTManager {
         return items
     }
 
-    /// 新增參考照片自訂風格（上限 3 組；新增後自動排在原圖正左方）
+    /// 新增參考照片自訂風格（上限 5 組；超過時依上傳先後順序自動覆蓋最早建立的一組，新增後排在原圖正左方）
     static func addCustomStyleFromPhoto(
         _ image: UIImage,
         customName: String?,
+        allowOverwriteOldest: Bool = true,
         lang: AppLanguage
-    ) throws -> LUTItem {
+    ) throws -> (item: LUTItem, overwrittenName: String?) {
         guard let cgImage = image.cgImage else {
             throw NSError(domain: "LUTManager", code: -2, userInfo: [
                 NSLocalizedDescriptionKey: lang == .zhHant ? "無法讀取照片像素" : "Cannot read photo pixels"
             ])
         }
-        return try addCustomStyleFromCGImage(cgImage, customName: customName, lang: lang)
+        return try addCustomStyleFromCGImage(
+            cgImage,
+            customName: customName,
+            allowOverwriteOldest: allowOverwriteOldest,
+            lang: lang
+        )
     }
 
     static func addCustomStyleFromCGImage(
         _ cgImage: CGImage,
         customName: String?,
+        allowOverwriteOldest: Bool = true,
         lang: AppLanguage
-    ) throws -> LUTItem {
+    ) throws -> (item: LUTItem, overwrittenName: String?) {
         var metas = loadCustomStyleMetas()
-        guard metas.count < maxCustomStyleCount else {
+        if metas.count >= maxCustomStyleCount && !allowOverwriteOldest {
             throw NSError(domain: "LUTManager", code: -20, userInfo: [
                 NSLocalizedDescriptionKey: lang == .zhHant
-                    ? "自訂風格最多儲存 3 組（長按現有自訂風格可刪除或重新命名）"
-                    : "Maximum 3 custom styles reached (manage existing styles first)"
+                    ? "自訂風格最多儲存 \(maxCustomStyleCount) 組（可選取風格點選垃圾桶刪除）"
+                    : "Maximum \(maxCustomStyleCount) custom styles reached"
             ])
         }
 
@@ -251,8 +275,21 @@ enum LUTManager {
         }
         try utf8Data.write(to: destURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
 
-        let nextNumber = metas.count + 1
-        let fallbackCode = "C0\(nextNumber)"
+        var overwrittenOldestName: String? = nil
+        while metas.count >= maxCustomStyleCount {
+            let oldest = metas.removeFirst()
+            if overwrittenOldestName == nil {
+                overwrittenOldestName = oldest.name
+            }
+            let oldestURL = userLUTDirectory.appendingPathComponent(oldest.filename)
+            try? FileManager.default.removeItem(at: oldestURL)
+        }
+
+        let usedCodes = Set(metas.map { $0.name.uppercased() })
+        let fallbackCode = (1...maxCustomStyleCount)
+            .map { String(format: "C%02d", $0) }
+            .first(where: { !usedCodes.contains($0) }) ?? String(format: "C%02d", min(maxCustomStyleCount, metas.count + 1))
+
         let trimmed = (customName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = trimmed.isEmpty ? fallbackCode : String(trimmed.prefix(10))
 
@@ -270,7 +307,7 @@ enum LUTManager {
                 NSLocalizedDescriptionKey: "建立自訂風格失敗"
             ])
         }
-        return item
+        return (item, overwrittenOldestName)
     }
 
     static func renameCustomStyle(_ item: LUTItem, newName: String) {

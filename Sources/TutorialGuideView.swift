@@ -65,15 +65,15 @@ struct TutorialGuideView: View {
 
             GuideCard(
                 icon: "camera.filters",
-                title: settings.tr("2. 濾鏡選單、長按調強度與「照片抓色調」", "2. LUT Menu, Hold-to-Adjust & Photo Match"),
+                title: settings.tr("2. 無限循環 LUT 轉盤與 5 組自訂風格", "2. Infinite LUT Dial & 5 Custom Styles"),
                 bullets: [
                     settings.tr(
-                        "單點「濾鏡」展開選單；選取濾鏡後，直接「長按濾鏡按鈕並上下滑動」即可無段微調 0%–100% 強度（即時同步於頂部規格列）。",
-                        "Tap 'LUT' to open the picker. Once a LUT is active, press-and-hold the 'LUT' button and slide up/down to adjust 0%–100% strength."
+                        "點選右下角「LUT」展開無限循環轉盤，左右滑動切換濾鏡；選定後「長按轉盤或右下角 LUT 鈕並上下滑動」即可微調 0%–100% 強度。",
+                        "Tap bottom-right 'LUT' to open the infinite dial and swipe left/right to switch; hold and drag up/down to scrub 0%–100% strength."
                     ),
                     settings.tr(
-                        "免找 .cube 檔秘訣：點選「✨ 照片抓色調」，從相簿挑一張其他相機拍出、你很喜歡的色調照片，系統會自動分析色偏與曲線生成專屬 3D LUT！",
-                        "No .cube file needed: tap '✨ Match Photo' and pick any reference photo you love — the app automatically extracts its color look into a custom 3D LUT."
+                        "點選轉盤最左側「+」挑選喜歡的參考照片即可提取專屬 3D LUT（排於原圖左方，上限 5 組）；選中自訂風格可隨時點選「刪除」，滿 5 組時繼續新增會自動覆蓋最早建立的一組。",
+                        "Tap '+' on the left to extract a custom 3D LUT from any reference photo (up to 5 slots left of OFF). Tap 'Del' to remove anytime, or overwrite the oldest slot when full."
                     )
                 ]
             )

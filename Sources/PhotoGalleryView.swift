@@ -252,7 +252,17 @@ private struct GalleryPhotoDetailView: View {
                         GalleryInfoRow(label: settings.tr("拍攝位置", "Location"), value: loc)
                     }
                     if !summary.isVideo {
-                        GalleryInfoRow(label: settings.tr("系統銳化 / 亮度塗抹", "Sharpening / Lum NR"), value: "0.0")
+                        if summary.isImportedFromAlbum && !summary.isTrueRaw {
+                            GalleryInfoRow(
+                                label: settings.tr("編輯管線額外銳化", "Editor Extra Sharpening"),
+                                value: "0.0"
+                            )
+                        } else {
+                            GalleryInfoRow(
+                                label: settings.tr("系統銳化 / 亮度塗抹", "Sharpening / Lum NR"),
+                                value: "0.0"
+                            )
+                        }
                     }
                     GalleryInfoRow(label: settings.tr("廣色域空間", "Color Space"), value: "Display P3")
                 }

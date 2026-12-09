@@ -12,6 +12,8 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
     nonisolated(unsafe) private var latestImage: CIImage?
     nonisolated(unsafe) private var targetPortraitRatio: CGFloat = 3.0 / 4.0
     nonisolated(unsafe) private var displayMode: ViewfinderDisplayMode = .cropFit
+    nonisolated(unsafe) weak var previewLayer: CALayer?
+    nonisolated(unsafe) var onPreviewLayerReady: (@Sendable () -> Void)?
     weak var mtkView: MTKView?
 
     override init() {
@@ -145,6 +147,8 @@ struct MetalCameraView: UIViewRepresentable {
         view.contentMode = .scaleAspectFit
         view.backgroundColor = .black
         renderer.mtkView = view
+        renderer.previewLayer = view.layer
+        renderer.onPreviewLayerReady?()
         return view
     }
 
