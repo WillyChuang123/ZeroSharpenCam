@@ -14,7 +14,6 @@ struct ContentView: View {
     @State private var isDraggingViewfinderEV = false
     @State private var pinchBaseFocalMM: CGFloat? = nil
     @State private var isAdjustingFocalZoom = false
-    @State private var focalBarDragAnchorMM: CGFloat? = nil
     @State private var lastHapticFocalPreset: Int? = nil
 
     // 懸浮毛玻璃介面狀態
@@ -248,10 +247,43 @@ struct ContentView: View {
             let cropFrame = calculateActiveCropRect(in: geo.size, portraitRatio: activeRatio)
 
             ZStack {
-                MetalCameraView(renderer: cam.renderer)
+                MetalCameraView(
+                    renderer: cam.renderer,
+                    onPinchBegan: {
+                        pinchBaseFocalMM = cam.currentEquivalentMM
+                        isAdjustingFocalZoom = true
+                        evDragStart = nil
+                        isDraggingViewfinderEV = false
+                    },
+                    onPinchScaleChanged: { scale in
+                        let base = pinchBaseFocalMM ?? cam.currentEquivalentMM
+                        cam.setEquivalentFocalLength(
+                            base * scale,
+                            isInteractivePinch: true,
+                            persist: false
+                        )
+                        let roundedMM = Int(cam.currentEquivalentMM.rounded())
+                        if cam.quickFocalPresetsMM.contains(roundedMM), lastHapticFocalPreset != roundedMM {
+                            lastHapticFocalPreset = roundedMM
+                            fireTickHaptic()
+                        }
+                    },
+                    onPinchEnded: {
+                        pinchBaseFocalMM = nil
+                        lastHapticFocalPreset = nil
+                        cam.settleOptimalLensAfterPinch()
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            if pinchBaseFocalMM == nil {
+                                isAdjustingFocalZoom = false
+                            }
+                        }
+                    }
+                )
                     .frame(width: geo.size.width, height: geo.size.height)
                     .contentShape(Rectangle())
                     .onTapGesture { location in
+                        guard pinchBaseFocalMM == nil else { return }
                         if showFilterMenu {
                             withAnimation(.easeOut(duration: 0.16)) {
                                 showFilterMenu = false
@@ -261,12 +293,13 @@ struct ContentView: View {
                         handleTapToFocus(at: location, in: cropFrame)
                     }
                     .onLongPressGesture(minimumDuration: 0.5) {
+                        guard pinchBaseFocalMM == nil else { return }
                         let pt = focusPoint ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
                         fireImpactHaptic()
                         handleTapToFocus(at: pt, in: cropFrame, lock: true)
                     }
                     .gesture(
-                        DragGesture(minimumDistance: 14)
+                        DragGesture(minimumDistance: 16)
                             .onChanged { value in
                                 guard pinchBaseFocalMM == nil else { return }
                                 if evDragStart == nil {
@@ -285,36 +318,6 @@ struct ContentView: View {
                                 Task { @MainActor in
                                     try? await Task.sleep(nanoseconds: 550_000_000)
                                     isDraggingViewfinderEV = false
-                                }
-                            }
-                    )
-                    .simultaneousGesture(
-                        MagnificationGesture()
-                            .onChanged { scale in
-                                if pinchBaseFocalMM == nil {
-                                    pinchBaseFocalMM = cam.currentEquivalentMM
-                                    isAdjustingFocalZoom = true
-                                    evDragStart = nil
-                                    isDraggingViewfinderEV = false
-                                }
-                                let base = pinchBaseFocalMM ?? cam.currentEquivalentMM
-                                let targetMM = base * scale
-                                cam.setEquivalentFocalLength(targetMM, persist: false)
-                                let roundedMM = Int(cam.currentEquivalentMM.rounded())
-                                if cam.quickFocalPresetsMM.contains(roundedMM), lastHapticFocalPreset != roundedMM {
-                                    lastHapticFocalPreset = roundedMM
-                                    fireTickHaptic()
-                                }
-                            }
-                            .onEnded { _ in
-                                pinchBaseFocalMM = nil
-                                lastHapticFocalPreset = nil
-                                cam.persistCurrentCameraStateIfEnabled()
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 450_000_000)
-                                    if pinchBaseFocalMM == nil && focalBarDragAnchorMM == nil {
-                                        isAdjustingFocalZoom = false
-                                    }
                                 }
                             }
                     )
@@ -437,13 +440,6 @@ struct ContentView: View {
                 infiniteGradientLUTDialCard
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
-            }
-
-            // 3.5 經典等效焦距快速切換列 (13 / 24 / 26 / 28 / 35 / 50 / 望遠 mm + 左右滑動無段變焦)
-            if !isControlsHidden {
-                quickFocalLengthBar
-                    .padding(.horizontal, 14)
-                    .transition(AnyTransition.opacity)
             }
 
             // 4. 五大光學參數毛玻璃列
@@ -720,7 +716,7 @@ struct ContentView: View {
         let count = max(1, ring.count)
         let centerIdx = currentRingIndex
         let itemStep: CGFloat = 58.0
-        let dragStepPoints: CGFloat = 52.0
+        let dragStepPoints: CGFloat = 42.0
 
         return VStack(spacing: 8) {
             // 標題與自訂風格管理小列
@@ -864,9 +860,9 @@ struct ContentView: View {
                             endPoint: .trailing
                         )
                     )
-                    // 水平滑動：以起點錨點索引精準對映位移，每滑動 54pt 切換 1 格，絕不因高更新率連續暴衝
+                    // 水平滑動：採用四捨五入中點切換 (.rounded())，只要滑過半格 (21pt) 進入中央黃框即「當下同步套用預覽」，手指滑動全程零延遲顯示濾鏡！
                     .gesture(
-                        DragGesture(minimumDistance: 10)
+                        DragGesture(minimumDistance: 8)
                             .onChanged { val in
                                 guard !isScrubbingLUTIntensity else { return }
                                 if wheelDragStartIdx == nil {
@@ -874,7 +870,7 @@ struct ContentView: View {
                                     wheelConsumedSteps = 0
                                 }
                                 let anchorIdx = wheelDragStartIdx ?? centerIdx
-                                let stepOffset = Int((-val.translation.width) / dragStepPoints)
+                                let stepOffset = Int(((-val.translation.width) / dragStepPoints).rounded())
 
                                 if stepOffset != wheelConsumedSteps {
                                     wheelConsumedSteps = stepOffset
@@ -884,24 +880,12 @@ struct ContentView: View {
                                 }
 
                                 let remainder = val.translation.width + CGFloat(stepOffset) * dragStepPoints
-                                wheelDragOffsetX = remainder * 0.58
+                                wheelDragOffsetX = remainder * 0.72
                             }
-                            .onEnded { val in
-                                let anchorIdx = wheelDragStartIdx ?? centerIdx
-                                if wheelConsumedSteps == 0 && !isScrubbingLUTIntensity {
-                                    if val.translation.width <= -24 {
-                                        let nextIdx = (anchorIdx + 1) % count
-                                        cam.selectedLUT = ring[nextIdx]
-                                        fireTickHaptic()
-                                    } else if val.translation.width >= 24 {
-                                        let prevIdx = (anchorIdx - 1 + count) % count
-                                        cam.selectedLUT = ring[prevIdx]
-                                        fireTickHaptic()
-                                    }
-                                }
+                            .onEnded { _ in
                                 wheelDragStartIdx = nil
                                 wheelConsumedSteps = 0
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
                                     wheelDragOffsetX = 0
                                 }
                             }
@@ -916,6 +900,7 @@ struct ContentView: View {
                                 case .second(true, nil):
                                     if !isScrubbingLUTIntensity {
                                         isScrubbingLUTIntensity = true
+                                        cam.isScrubbingLUTIntensityActive = true
                                         lutDragAnchor = cam.lutIntensity
                                         wheelDragOffsetX = 0
                                         wheelDragStartIdx = nil
@@ -925,6 +910,7 @@ struct ContentView: View {
                                 case .second(true, let drag?):
                                     if !isScrubbingLUTIntensity {
                                         isScrubbingLUTIntensity = true
+                                        cam.isScrubbingLUTIntensityActive = true
                                         lutDragAnchor = cam.lutIntensity
                                     }
                                     let delta = Float(-drag.translation.height / 145.0)
@@ -935,7 +921,9 @@ struct ContentView: View {
                             }
                             .onEnded { _ in
                                 isScrubbingLUTIntensity = false
+                                cam.isScrubbingLUTIntensityActive = false
                                 lutDragAnchor = nil
+                                cam.persistCurrentCameraStateIfEnabled()
                             }
                     )
                 }
@@ -1020,83 +1008,6 @@ struct ContentView: View {
             }
         }
         .frame(width: 52, height: 36)
-    }
-
-    // MARK: - 3.5 經典等效焦距快速切換列 (支援點選 26/28/35/50mm 快速切換 + 左右拖曳無段變焦)
-    private var quickFocalLengthBar: some View {
-        let presets = cam.quickFocalPresetsMM
-        let currentRounded = Int(cam.currentEquivalentMM.rounded())
-        let matchesPreset = presets.contains(where: { abs($0 - currentRounded) <= 1 })
-
-        return HStack(spacing: 4) {
-            ForEach(presets, id: \.self) { mm in
-                let isSelected = abs(currentRounded - mm) <= 1
-                Button {
-                    fireTickHaptic()
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        cam.setEquivalentFocalLength(CGFloat(mm))
-                    }
-                } label: {
-                    Text(isSelected ? "\(currentRounded)mm" : "\(mm)")
-                        .font(.system(size: isSelected ? 11 : 10.5, weight: isSelected ? .heavy : .semibold, design: .monospaced))
-                        .padding(.horizontal, isSelected ? 9 : 7)
-                        .padding(.vertical, 5)
-                        .background(
-                            isSelected
-                                ? Color.yellow
-                                : Color.white.opacity(0.08)
-                        )
-                        .foregroundColor(isSelected ? .black : .white.opacity(0.88))
-                        .clipShape(Capsule())
-                }
-            }
-
-            if !matchesPreset {
-                Text("\(currentRounded)mm")
-                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.yellow)
-                    .foregroundColor(.black)
-                    .clipShape(Capsule())
-            }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 4)
-        .background(.ultraThinMaterial)
-        .clipShape(Capsule())
-        .overlay(
-            Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
-        )
-        .gesture(
-            DragGesture(minimumDistance: 10)
-                .onChanged { val in
-                    if focalBarDragAnchorMM == nil {
-                        focalBarDragAnchorMM = cam.currentEquivalentMM
-                        isAdjustingFocalZoom = true
-                    }
-                    let anchor = focalBarDragAnchorMM ?? cam.currentEquivalentMM
-                    // 指數比例無段平滑變焦：向右滑放大焦距、向左滑縮小焦距
-                    let factor = pow(2.0, Double(val.translation.width) / 135.0)
-                    cam.setEquivalentFocalLength(anchor * CGFloat(factor), persist: false)
-                    let rounded = Int(cam.currentEquivalentMM.rounded())
-                    if presets.contains(rounded), lastHapticFocalPreset != rounded {
-                        lastHapticFocalPreset = rounded
-                        fireTickHaptic()
-                    }
-                }
-                .onEnded { _ in
-                    focalBarDragAnchorMM = nil
-                    lastHapticFocalPreset = nil
-                    cam.persistCurrentCameraStateIfEnabled()
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 450_000_000)
-                        if pinchBaseFocalMM == nil && focalBarDragAnchorMM == nil {
-                            isAdjustingFocalZoom = false
-                        }
-                    }
-                }
-        )
     }
 
     // MARK: - 4. 五大光學參數毛玻璃列
@@ -1456,12 +1367,14 @@ struct ContentView: View {
                     case .second(true, nil):
                         if !isScrubbingLUTIntensity {
                             isScrubbingLUTIntensity = true
+                            cam.isScrubbingLUTIntensityActive = true
                             lutDragAnchor = cam.lutIntensity
                             fireImpactHaptic()
                         }
                     case .second(true, let drag?):
                         if !isScrubbingLUTIntensity {
                             isScrubbingLUTIntensity = true
+                            cam.isScrubbingLUTIntensityActive = true
                             lutDragAnchor = cam.lutIntensity
                         }
                         let delta = Float(-drag.translation.height / 145.0)
@@ -1472,7 +1385,9 @@ struct ContentView: View {
                 }
                 .onEnded { _ in
                     isScrubbingLUTIntensity = false
+                    cam.isScrubbingLUTIntensityActive = false
                     lutDragAnchor = nil
+                    cam.persistCurrentCameraStateIfEnabled()
                 }
         )
     }

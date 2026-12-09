@@ -22,6 +22,12 @@ private struct SendableCaptureDeviceBox: @unchecked Sendable {
     let device: AVCaptureDevice
 }
 
+private struct PreviewLUTSpec: Sendable {
+    let dimension: Int
+    let cubeData: Data
+    let intensity: Float
+}
+
 enum CameraCaptureMode: String, CaseIterable, Identifiable, Sendable {
     case photo
     case video
@@ -271,9 +277,12 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var lutIntensity: Float = 1.0 {
         didSet {
             syncPreviewLUT()
-            persistCurrentCameraStateIfEnabled()
+            if !isScrubbingLUTIntensityActive {
+                persistCurrentCameraStateIfEnabled()
+            }
         }
     }
+    var isScrubbingLUTIntensityActive: Bool = false
     private var stashedLUTBeforeDNG: LUTItem? = nil
     private var isRestoringPersistedState = false
     private var hasRestoredPersistedState = false
@@ -345,8 +354,14 @@ final class CameraEngine: NSObject, ObservableObject {
     private var recordingTimerTask: Task<Void, Never>?
     private var simulatorBaseImage: CIImage?
 
-    nonisolated(unsafe) private var activePreviewFilter: CIFilter?
-    nonisolated(unsafe) private var activeVideoCropZoom: CGFloat = 1.0
+    private nonisolated let previewLUTLock = NSLock()
+    nonisolated(unsafe) private var activePreviewLUTSpec: PreviewLUTSpec? = nil
+    nonisolated(unsafe) private var activeTargetEquivalentMM: CGFloat = 24.0
+    nonisolated(unsafe) private var backUltraWideBaseMM: CGFloat = 13.0
+    nonisolated(unsafe) private var backWideBaseMM: CGFloat = 24.0
+    nonisolated(unsafe) private var backTeleBaseMM: CGFloat = 77.0
+    nonisolated(unsafe) private var frontLensBaseMM: CGFloat = 24.0
+    nonisolated(unsafe) private var isLensSwitchInFlight: Bool = false
     nonisolated(unsafe) private var isRecordingOnVideoQueue = false
     nonisolated(unsafe) private var activeVideoWriter: LUTVideoWriter?
     nonisolated(unsafe) private var pendingVideoConfig: PendingVideoConfig?
@@ -636,6 +651,7 @@ final class CameraEngine: NSObject, ObservableObject {
             case .builtInUltraWideCamera:
                 let estUW = Self.estimateEquivalentFocalMM(fovDegrees: Double(device.activeFormat.videoFieldOfView), fallback: 13)
                 let uwMM: CGFloat = (estUW >= 13.6 && estUW <= 15.5) ? 14 : 13
+                backUltraWideBaseMM = uwMM
                 detected.append(CameraLensOption(
                     id: "back_\(Int(uwMM))mm",
                     label: "\(Int(uwMM))mm",
@@ -645,6 +661,7 @@ final class CameraEngine: NSObject, ObservableObject {
                     baseEquivalentMM: uwMM
                 ))
             case .builtInWideAngleCamera:
+                backWideBaseMM = wideBaseMM
                 detected.append(CameraLensOption(
                     id: "back_\(Int(wideBaseMM))mm",
                     label: "\(Int(wideBaseMM))mm",
@@ -655,6 +672,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 ))
             case .builtInTelephotoCamera:
                 let rawTeleMM = Self.snapTelephotoFocalMM(wideBaseMM * CGFloat(teleMultiplier))
+                backTeleBaseMM = rawTeleMM
                 detected.append(CameraLensOption(
                     id: "back_\(Int(rawTeleMM))mm",
                     label: "\(Int(rawTeleMM))mm",
@@ -681,6 +699,7 @@ final class CameraEngine: NSObject, ObservableObject {
             hasFrontCamera = true
             let estFront = Self.estimateEquivalentFocalMM(fovDegrees: Double(frontDev.activeFormat.videoFieldOfView), fallback: 24)
             let frontMM = max(20, min(28, estFront.rounded()))
+            frontLensBaseMM = frontMM
             frontLensOption = CameraLensOption(
                 id: "front_\(Int(frontMM))mm",
                 label: "\(Int(frontMM))mm",
@@ -699,6 +718,8 @@ final class CameraEngine: NSObject, ObservableObject {
             currentLens = defaultWide
             lastRearLens = defaultWide
             currentEquivalentMM = defaultWide.baseEquivalentMM
+            activeTargetEquivalentMM = defaultWide.baseEquivalentMM
+            renderer.setTargetEquivalentMM(defaultWide.baseEquivalentMM)
             currentAperture = defaultWide.aperture
         }
     }
@@ -960,35 +981,71 @@ final class CameraEngine: NSObject, ObservableObject {
         return set.sorted()
     }
 
-    func setEquivalentFocalLength(_ targetMM: CGFloat, persist: Bool = true) {
+    func setEquivalentFocalLength(
+        _ targetMM: CGFloat,
+        isInteractivePinch: Bool = false,
+        persist: Bool = true
+    ) {
         let clampedMM = max(minEquivalentMM, min(maxEquivalentMM, targetMM))
         currentEquivalentMM = clampedMM
+        activeTargetEquivalentMM = clampedMM
+        renderer.setTargetEquivalentMM(clampedMM)
 
-        let activeLens: CameraLensOption
-        if isUsingFrontCamera {
-            activeLens = currentLens
-        } else {
-            let candidate = rearLenses.last(where: { $0.baseEquivalentMM <= clampedMM + 0.25 })
-                ?? rearLenses.first
-                ?? currentLens
-            if candidate != currentLens && !isRecordingVideo {
-                switchLens(to: candidate, preserveTargetMM: clampedMM)
+        if !isUsingFrontCamera && !isRecordingVideo {
+            if isInteractivePinch {
+                // 雙指縮放進行中採用遲滯區間（Hysteresis）與單一佇列保護，徹底避免在 24mm 交界來回切換鏡頭造成閃爍與忽大忽小
+                if !isLensSwitchInFlight, let desired = chooseRearLensWithHysteresis(for: clampedMM) {
+                    if desired != currentLens {
+                        switchLens(to: desired, preserveTargetMM: clampedMM)
+                    }
+                }
+            } else {
+                let candidate = rearLenses.last(where: { $0.baseEquivalentMM <= clampedMM + 0.25 })
+                    ?? rearLenses.first
+                    ?? currentLens
+                if candidate != currentLens {
+                    switchLens(to: candidate, preserveTargetMM: clampedMM)
+                }
             }
-            activeLens = isRecordingVideo ? currentLens : candidate
-        }
-
-        let cropZoom = max(1.0, clampedMM / max(10.0, activeLens.baseEquivalentMM))
-        renderer.setZoomFactor(cropZoom)
-        videoQueue.async { [weak self] in
-            self?.activeVideoCropZoom = cropZoom
         }
 
         if isSimulatorMode {
             renderSimulatorFrame()
         }
-        if persist {
+        if persist && !isInteractivePinch {
             persistCurrentCameraStateIfEnabled()
         }
+    }
+
+    /// 雙指縮放放開後，平順落位至最佳原生光學鏡頭（因逐幀帶有 frameBaseMM，切換過程畫面比例完全不跳動）
+    func settleOptimalLensAfterPinch() {
+        if !isUsingFrontCamera && !isRecordingVideo {
+            let candidate = rearLenses.last(where: { $0.baseEquivalentMM <= currentEquivalentMM + 0.25 })
+                ?? rearLenses.first
+                ?? currentLens
+            if candidate != currentLens {
+                switchLens(to: candidate, preserveTargetMM: currentEquivalentMM)
+            }
+        }
+        persistCurrentCameraStateIfEnabled()
+    }
+
+    private func chooseRearLensWithHysteresis(for mm: CGFloat) -> CameraLensOption? {
+        guard rearLenses.count > 1 else { return rearLenses.first }
+        let currBase = currentLens.baseEquivalentMM
+
+        // 往下縮小至更廣角鏡頭：一旦低於目前鏡頭原生廣角極限 (< currBase - 0.2mm) 才切換至更廣鏡頭
+        if mm < currBase - 0.2 {
+            return rearLenses.last(where: { $0.baseEquivalentMM <= mm + 0.25 }) ?? rearLenses.first
+        }
+
+        // 往上放大至更長焦鏡頭：需超過下一顆實體鏡頭基礎焦距 12%（例如 24mm 需超過 27mm）才切換，避免在 23~26mm 頻繁震盪
+        if let nextLonger = rearLenses.first(where: { $0.baseEquivalentMM > currBase + 1.0 }),
+           mm >= nextLonger.baseEquivalentMM * 1.12 {
+            return rearLenses.last(where: { mm >= $0.baseEquivalentMM * 1.08 }) ?? nextLonger
+        }
+
+        return currentLens
     }
 
     func cycleNextFocalPreset() {
@@ -1005,12 +1062,9 @@ final class CameraEngine: NSObject, ObservableObject {
     func switchLens(to lens: CameraLensOption, preserveTargetMM: CGFloat? = nil) {
         guard !isRecordingVideo else { return }
         let targetMM = preserveTargetMM ?? lens.baseEquivalentMM
-        let cropZoom = max(1.0, targetMM / max(10.0, lens.baseEquivalentMM))
         currentEquivalentMM = targetMM
-        renderer.setZoomFactor(cropZoom)
-        videoQueue.async { [weak self] in
-            self?.activeVideoCropZoom = cropZoom
-        }
+        activeTargetEquivalentMM = targetMM
+        renderer.setTargetEquivalentMM(targetMM)
 
         guard lens != currentLens else {
             if isSimulatorMode { renderSimulatorFrame() }
@@ -1035,10 +1089,12 @@ final class CameraEngine: NSObject, ObservableObject {
         let isPhotoMode = (captureMode == .photo)
         let stab = (!isPhotoMode && activeVideoStabilization)
         let mirrorPhoto = activeMirrorFrontPhoto
+        isLensSwitchInFlight = true
 
         sessionQueue.async { [weak self] in
-            guard let self,
-                  let newDevice = AVCaptureDevice.default(lens.deviceType, for: .video, position: lens.position),
+            guard let self else { return }
+            defer { self.isLensSwitchInFlight = false }
+            guard let newDevice = AVCaptureDevice.default(lens.deviceType, for: .video, position: lens.position),
                   let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
 
             self.session.beginConfiguration()
@@ -1326,16 +1382,25 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - LUT 管理
+    // MARK: - LUT 管理（執行緒安全之不可變 PreviewLUTSpec + GPU 即時強度混合，零延遲不掉幀）
     private func syncPreviewLUT() {
-        let chosen = selectedLUT
-        let strength = lutIntensity
+        let spec: PreviewLUTSpec?
+        if !isPureDNGNoFilterLocked, let chosen = selectedLUT, lutIntensity > 0.005 {
+            spec = PreviewLUTSpec(
+                dimension: chosen.dimension,
+                cubeData: chosen.cubeData,
+                intensity: max(0.0, min(1.0, lutIntensity))
+            )
+        } else {
+            spec = nil
+        }
+
+        previewLUTLock.lock()
+        activePreviewLUTSpec = spec
+        previewLUTLock.unlock()
+
         if isSimulatorMode {
             renderSimulatorFrame()
-            return
-        }
-        videoQueue.async { [weak self] in
-            self?.activePreviewFilter = chosen?.makeFilter(intensity: strength)
         }
     }
 
@@ -1362,6 +1427,7 @@ final class CameraEngine: NSObject, ObservableObject {
         if let prevID {
             selectedLUT = availableLUTs.first(where: { $0.id == prevID })
         }
+        syncPreviewLUT()
     }
 
     func importCubeLUT(from url: URL, lang: AppLanguage) {
@@ -1386,7 +1452,14 @@ final class CameraEngine: NSObject, ObservableObject {
             showToast(lang == .zhHant ? "自訂風格最多 \(LUTManager.maxCustomStyleCount) 組" : "Max \(LUTManager.maxCustomStyleCount) custom styles")
             return
         }
-        guard let cg = image.cgImage else {
+        // 先於主執行緒將任意來源 UIImage (含 HEIC / CIImage / EXIF 旋轉) 正規化為 128×128 點陣 CGImage，避免傳遞 48MP 原圖並確保 100% 可讀取
+        let sampleDim = CGSize(width: 128, height: 128)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        let normalizedUI = UIGraphicsImageRenderer(size: sampleDim, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: sampleDim))
+        }
+        guard let cg = normalizedUI.cgImage ?? image.cgImage else {
             showToast(lang == .zhHant ? "無法讀取照片像素" : "Cannot read photo pixels")
             return
         }
@@ -1408,8 +1481,13 @@ final class CameraEngine: NSObject, ObservableObject {
                 guard let self else { return }
                 let created = result.item
                 self.availableLUTs = LUTManager.loadAllLUTs(lang: lang)
-                self.selectedLUT = self.availableLUTs.first(where: { $0.id == created.id }) ?? created
-                self.lutIntensity = 1.0
+                if self.isPureDNGNoFilterLocked {
+                    self.stashedLUTBeforeDNG = self.availableLUTs.first(where: { $0.id == created.id }) ?? created
+                } else {
+                    self.selectedLUT = self.availableLUTs.first(where: { $0.id == created.id }) ?? created
+                    self.lutIntensity = 1.0
+                    self.syncPreviewLUT()
+                }
                 let maxSlots = LUTManager.maxCustomStyleCount
                 if let overwritten = result.overwrittenName {
                     self.showToast(
@@ -1874,6 +1952,12 @@ final class CameraEngine: NSObject, ObservableObject {
         currentLens = simLenses[1]
         lastRearLens = simLenses[1]
         currentEquivalentMM = 24
+        activeTargetEquivalentMM = 24
+        backUltraWideBaseMM = 13
+        backWideBaseMM = 24
+        backTeleBaseMM = 77
+        frontLensBaseMM = 24
+        renderer.setTargetEquivalentMM(24)
         frontLensOption = CameraLensOption(id: "sim_front", label: "24mm", deviceType: .builtInWideAngleCamera, position: .front, aperture: 1.9, baseEquivalentMM: 24)
         currentAperture = 1.78
         sensorFormatBadge = "SIM RGGB 14-bit [rgg4] · 12MP"
@@ -1916,12 +2000,12 @@ final class CameraEngine: NSObject, ObservableObject {
             if let out = tempFilter.outputImage { img = out }
         }
 
-        if let filter = selectedLUT?.makeFilter(intensity: lutIntensity) {
+        if !isPureDNGNoFilterLocked, let filter = selectedLUT?.makeFilter(intensity: lutIntensity) {
             filter.setValue(img, forKey: kCIInputImageKey)
             if let out = filter.outputImage { img = out }
         }
 
-        renderer.updateFrame(img)
+        renderer.updateFrame(img, frameBaseMM: currentLens.baseEquivalentMM)
     }
 
     private func captureSimulatedPhoto() {
@@ -2080,17 +2164,56 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
 
-        if let filter = activePreviewFilter {
-            filter.setValue(image, forKey: kCIInputImageKey)
-            if let outputImg = filter.outputImage {
-                image = outputImg
+        // 1. 直接從該幀所屬 AVCaptureConnection 讀取實際拍攝此幀的實體鏡頭基礎焦距，100% 杜絕切換鏡頭過渡期的畫面忽大忽小！
+        let frameBaseMM: CGFloat
+        if let srcDevice = (connection.inputPorts.first?.input as? AVCaptureDeviceInput)?.device {
+            if srcDevice.position == .front {
+                frameBaseMM = frontLensBaseMM
+            } else {
+                switch srcDevice.deviceType {
+                case .builtInUltraWideCamera:
+                    frameBaseMM = backUltraWideBaseMM
+                case .builtInTelephotoCamera:
+                    frameBaseMM = backTeleBaseMM
+                default:
+                    frameBaseMM = backWideBaseMM
+                }
+            }
+        } else {
+            frameBaseMM = backWideBaseMM
+        }
+
+        // 2. 以不可變之 functional applyingFilter + GPU CIDissolveTransition 套用即時 3D LUT（無跨執行緒 CIFilter 競爭、無 CPU 大陣列重算阻塞）
+        previewLUTLock.lock()
+        let lutSpec = activePreviewLUTSpec
+        previewLUTLock.unlock()
+
+        if let spec = lutSpec {
+            let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            let fullGraded = image.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+                "inputCubeDimension": spec.dimension,
+                "inputCubeData": spec.cubeData,
+                "inputColorSpace": cs
+            ])
+            if spec.intensity >= 0.995 {
+                image = fullGraded
+            } else {
+                let srcExtent = image.extent
+                image = image
+                    .applyingFilter("CIDissolveTransition", parameters: [
+                        kCIInputTargetImageKey: fullGraded,
+                        kCIInputTimeKey: spec.intensity
+                    ])
+                    .cropped(to: srcExtent)
             }
         }
 
-        renderer.updateFrame(image)
+        renderer.updateFrame(image, frameBaseMM: frameBaseMM)
 
         if isRecordingOnVideoQueue {
-            let zoomedVideoImage = MetalCameraRenderer.centerZoomCrop(image: image, zoomFactor: activeVideoCropZoom)
+            let targetMM = activeTargetEquivalentMM
+            let frameZoom = max(1.0, targetMM / max(10.0, frameBaseMM))
+            let zoomedVideoImage = MetalCameraRenderer.centerZoomCrop(image: image, zoomFactor: frameZoom)
             if activeVideoWriter == nil, let cfg = pendingVideoConfig {
                 let evenW = max(2, (Int(zoomedVideoImage.extent.width) / 2) * 2)
                 let evenH = max(2, (Int(zoomedVideoImage.extent.height) / 2) * 2)

@@ -1,6 +1,7 @@
 import SwiftUI
 import MetalKit
 import CoreImage
+import UIKit
 
 final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private let device: MTLDevice?
@@ -10,8 +11,9 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
 
     private nonisolated let frameLock = NSLock()
     nonisolated(unsafe) private var latestImage: CIImage?
+    nonisolated(unsafe) private var latestFrameBaseMM: CGFloat = 24.0
+    nonisolated(unsafe) private var targetEquivalentMM: CGFloat = 24.0
     nonisolated(unsafe) private var targetPortraitRatio: CGFloat = 3.0 / 4.0
-    nonisolated(unsafe) private var currentZoomFactor: CGFloat = 1.0
     nonisolated(unsafe) private var displayMode: ViewfinderDisplayMode = .cropFit
     nonisolated(unsafe) weak var previewLayer: CALayer?
     nonisolated(unsafe) var onPreviewLayerReady: (@Sendable () -> Void)?
@@ -41,9 +43,9 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         }
     }
 
-    nonisolated func setZoomFactor(_ zoom: CGFloat) {
+    nonisolated func setTargetEquivalentMM(_ mm: CGFloat) {
         frameLock.lock()
-        currentZoomFactor = max(1.0, zoom)
+        targetEquivalentMM = max(10.0, mm)
         frameLock.unlock()
         Task { @MainActor [weak self] in
             self?.mtkView?.setNeedsDisplay()
@@ -59,9 +61,10 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         }
     }
 
-    nonisolated func updateFrame(_ image: CIImage) {
+    nonisolated func updateFrame(_ image: CIImage, frameBaseMM: CGFloat = 24.0) {
         frameLock.lock()
         latestImage = image
+        latestFrameBaseMM = max(10.0, frameBaseMM)
         frameLock.unlock()
 
         Task { @MainActor [weak self] in
@@ -74,8 +77,9 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
     func draw(in view: MTKView) {
         frameLock.lock()
         let rawImage = latestImage
+        let frameBaseMM = latestFrameBaseMM
+        let targetMM = targetEquivalentMM
         let ratio = targetPortraitRatio
-        let zoom = currentZoomFactor
         let mode = displayMode
         frameLock.unlock()
 
@@ -88,13 +92,15 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         let drawableSize = view.drawableSize
         guard drawableSize.width > 1, drawableSize.height > 1 else { return }
 
-        let zoomedImage = Self.centerZoomCrop(image: rawImage, zoomFactor: zoom)
+        // 依據「產生該幀之實體鏡頭實際基礎等效焦距 frameBaseMM」動態計算裁切倍率，徹底消除跨鏡頭切換時的忽大忽小割裂跳動！
+        let effectiveZoom = max(1.0, targetMM / max(10.0, frameBaseMM))
+        let zoomedImage = Self.centerZoomCrop(image: rawImage, zoomFactor: effectiveZoom, snapToIntegral: false)
         let blackBG = CIImage(color: CIColor.black).cropped(to: CGRect(origin: .zero, size: drawableSize))
         let composited: CIImage
 
         switch mode {
         case .cropFit:
-            let cropped = Self.centerCrop(image: zoomedImage, portraitWidthToHeight: ratio)
+            let cropped = Self.centerCrop(image: zoomedImage, portraitWidthToHeight: ratio, snapToIntegral: false)
             let ext = cropped.extent
             let scale = min(drawableSize.width / ext.width, drawableSize.height / ext.height)
             let scaled = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -123,19 +129,22 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         commandBuffer.commit()
     }
 
-    nonisolated static func centerZoomCrop(image: CIImage, zoomFactor: CGFloat) -> CIImage {
+    nonisolated static func centerZoomCrop(image: CIImage, zoomFactor: CGFloat, snapToIntegral: Bool = true) -> CIImage {
         let z = max(1.0, zoomFactor)
-        guard z > 1.005 else { return image }
+        guard z > 1.002 else { return image }
         let ext = image.extent
         guard ext.width > 2, ext.height > 2 else { return image }
         let newW = max(2.0, ext.width / z)
         let newH = max(2.0, ext.height / z)
-        let cropRect = CGRect(
+        var cropRect = CGRect(
             x: ext.origin.x + (ext.width - newW) / 2.0,
             y: ext.origin.y + (ext.height - newH) / 2.0,
             width: newW,
             height: newH
-        ).integral
+        )
+        if snapToIntegral {
+            cropRect = cropRect.integral
+        }
         let cropped = image.cropped(to: cropRect)
         return cropped.transformed(by: CGAffineTransform(
             translationX: -cropped.extent.origin.x,
@@ -143,7 +152,7 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         ))
     }
 
-    nonisolated static func centerCrop(image: CIImage, portraitWidthToHeight: CGFloat) -> CIImage {
+    nonisolated static func centerCrop(image: CIImage, portraitWidthToHeight: CGFloat, snapToIntegral: Bool = true) -> CIImage {
         let ext = image.extent
         guard ext.width > 0, ext.height > 0 else { return image }
 
@@ -163,12 +172,23 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
                 cropRect.size.height = newHeight
             }
         }
-        return image.cropped(to: cropRect.integral)
+        return image.cropped(to: snapToIntegral ? cropRect.integral : cropRect)
     }
 }
 
 struct MetalCameraView: UIViewRepresentable {
     let renderer: MetalCameraRenderer
+    var onPinchBegan: (() -> Void)? = nil
+    var onPinchScaleChanged: ((CGFloat) -> Void)? = nil
+    var onPinchEnded: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onPinchBegan: onPinchBegan,
+            onPinchScaleChanged: onPinchScaleChanged,
+            onPinchEnded: onPinchEnded
+        )
+    }
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
@@ -178,11 +198,52 @@ struct MetalCameraView: UIViewRepresentable {
         view.enableSetNeedsDisplay = true
         view.contentMode = .scaleAspectFit
         view.backgroundColor = .black
+        view.isMultipleTouchEnabled = true
+
+        // 原生 UIKit UIPinchGestureRecognizer 直接綁定於 MTKView，避免與 SwiftUI 單指拖曳／點擊手勢競爭造成閃爍跳動
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.cancelsTouchesInView = false
+        view.addGestureRecognizer(pinch)
+
         renderer.mtkView = view
         renderer.previewLayer = view.layer
         renderer.onPreviewLayerReady?()
         return view
     }
 
-    func updateUIView(_ uiView: MTKView, context: Context) {}
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        context.coordinator.onPinchBegan = onPinchBegan
+        context.coordinator.onPinchScaleChanged = onPinchScaleChanged
+        context.coordinator.onPinchEnded = onPinchEnded
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onPinchBegan: (() -> Void)?
+        var onPinchScaleChanged: ((CGFloat) -> Void)?
+        var onPinchEnded: (() -> Void)?
+
+        init(
+            onPinchBegan: (() -> Void)?,
+            onPinchScaleChanged: ((CGFloat) -> Void)?,
+            onPinchEnded: (() -> Void)?
+        ) {
+            self.onPinchBegan = onPinchBegan
+            self.onPinchScaleChanged = onPinchScaleChanged
+            self.onPinchEnded = onPinchEnded
+        }
+
+        @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                onPinchBegan?()
+            case .changed:
+                onPinchScaleChanged?(recognizer.scale)
+            case .ended, .cancelled, .failed:
+                onPinchEnded?()
+            default:
+                break
+            }
+        }
+    }
 }

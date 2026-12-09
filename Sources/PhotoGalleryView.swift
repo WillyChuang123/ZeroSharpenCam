@@ -193,7 +193,7 @@ struct PhotoGalleryView: View {
 // MARK: - 點擊相片直接進入全螢幕放大檢視器 (雙指縮放 + 雙擊放大 + 底部原生分享 / 編輯 / 資訊 / 刪除)
 private struct GalleryZoomPhotoView: View {
     let initialSummary: CapturedPhotoSummary
-    @ObservedObject var cam: CameraEngine
+    let cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
     @Environment(\.dismiss) private var dismiss
 
@@ -389,85 +389,135 @@ private struct GalleryZoomPhotoView: View {
     }
 }
 
-// MARK: - 原生 UIScrollView 雙指放大 (1x ~ 6x) 與雙擊 2.5x 檢視器
+// MARK: - 原生 UIScrollView 雙指無段放大 (1x ~ 6x) 與雙擊 2.8x 檢視器（採用 contentInset 置中，絕不在縮放中覆寫 frame）
 private struct ZoomablePhotoScrollView: UIViewRepresentable {
     let image: UIImage
     let onSingleTap: () -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap)
+    func makeUIView(context: Context) -> NativePhotoZoomScrollView {
+        let view = NativePhotoZoomScrollView()
+        view.onSingleTap = onSingleTap
+        view.configureImage(image)
+        return view
     }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
-        scrollView.delegate = context.coordinator
-        scrollView.minimumZoomScale = 1.0
-        scrollView.maximumZoomScale = 6.0
-        scrollView.bouncesZoom = true
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.backgroundColor = .black
-        scrollView.contentInsetAdjustmentBehavior = .never
+    func updateUIView(_ uiView: NativePhotoZoomScrollView, context: Context) {
+        uiView.onSingleTap = onSingleTap
+        if uiView.displayedImage !== image {
+            uiView.configureImage(image)
+        }
+    }
+}
 
-        let imageView = UIImageView(image: image)
+@MainActor
+private final class NativePhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
+    private let imageView = UIImageView()
+    private var lastLaidOutBoundsSize: CGSize = .zero
+    private(set) var displayedImage: UIImage?
+    var onSingleTap: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        minimumZoomScale = 1.0
+        maximumZoomScale = 6.0
+        bouncesZoom = true
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        backgroundColor = .black
+        contentInsetAdjustmentBehavior = .never
+
         imageView.contentMode = .scaleAspectFit
         imageView.clipsToBounds = true
         imageView.isUserInteractionEnabled = true
-        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        scrollView.addSubview(imageView)
-        context.coordinator.imageView = imageView
-        context.coordinator.scrollView = scrollView
+        addSubview(imageView)
 
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
-        scrollView.addGestureRecognizer(doubleTap)
+        addGestureRecognizer(doubleTap)
 
-        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
-        scrollView.addGestureRecognizer(singleTap)
-
-        return scrollView
+        addGestureRecognizer(singleTap)
     }
 
-    func updateUIView(_ scrollView: UIScrollView, context: Context) {
-        if context.coordinator.imageView?.image !== image {
-            scrollView.setZoomScale(1.0, animated: false)
-            context.coordinator.imageView?.image = image
-        }
-        context.coordinator.imageView?.frame = scrollView.bounds
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    @MainActor
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        weak var imageView: UIImageView?
-        weak var scrollView: UIScrollView?
-        let onSingleTap: () -> Void
+    func configureImage(_ image: UIImage) {
+        displayedImage = image
+        imageView.image = image
+        lastLaidOutBoundsSize = .zero
+        setNeedsLayout()
+    }
 
-        init(onSingleTap: @escaping () -> Void) {
-            self.onSingleTap = onSingleTap
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        // 僅在視窗尺寸真正改變或剛換圖時重設基準尺寸，縮放與拖曳過程中絕不觸碰 imageView.frame！
+        if bounds.size != lastLaidOutBoundsSize {
+            lastLaidOutBoundsSize = bounds.size
+            resetBaseImageLayout()
+        }
+    }
+
+    private func resetBaseImageLayout() {
+        setZoomScale(1.0, animated: false)
+        imageView.transform = .identity
+
+        guard let img = displayedImage, img.size.width > 0, img.size.height > 0 else {
+            imageView.frame = CGRect(origin: .zero, size: bounds.size)
+            contentSize = bounds.size
+            contentInset = .zero
+            return
         }
 
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
-        }
+        let scale = min(bounds.width / img.size.width, bounds.height / img.size.height)
+        let fittedSize = CGSize(
+            width: floor(img.size.width * scale),
+            height: floor(img.size.height * scale)
+        )
+        imageView.frame = CGRect(origin: .zero, size: fittedSize)
+        contentSize = fittedSize
+        updateCenteringInsets()
+    }
 
-        @objc func handleSingleTap() {
-            onSingleTap()
-        }
+    private func updateCenteringInsets() {
+        let insetX = max(0, (bounds.width - contentSize.width) * 0.5)
+        let insetY = max(0, (bounds.height - contentSize.height) * 0.5)
+        contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+    }
 
-        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let scrollView else { return }
-            if scrollView.zoomScale > 1.05 {
-                scrollView.setZoomScale(1.0, animated: true)
-            } else {
-                let point = recognizer.location(in: imageView)
-                let targetScale: CGFloat = 2.6
-                let w = scrollView.bounds.width / targetScale
-                let h = scrollView.bounds.height / targetScale
-                let zoomRect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
-                scrollView.zoom(to: zoomRect, animated: true)
-            }
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        updateCenteringInsets()
+    }
+
+    @objc private func handleSingleTap() {
+        onSingleTap?()
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        if zoomScale > 1.05 {
+            setZoomScale(1.0, animated: true)
+        } else {
+            let point = recognizer.location(in: imageView)
+            let targetScale: CGFloat = 2.8
+            let w = imageView.bounds.width / targetScale
+            let h = imageView.bounds.height / targetScale
+            let zoomRect = CGRect(
+                x: point.x - w * 0.5,
+                y: point.y - h * 0.5,
+                width: w,
+                height: h
+            )
+            zoom(to: zoomRect, animated: true)
         }
     }
 }

@@ -437,18 +437,18 @@ enum LUTManager {
         let stdL = sqrtf(max(0.001, sumL2 / n - meanL * meanL))
         let meanChroma = sumC / n
 
-        let sShiftA = clamp((shadowCount > 10 ? shadowA / shadowCount : 0) * 0.55, -0.045, 0.045)
-        let sShiftB = clamp((shadowCount > 10 ? shadowB / shadowCount : 0) * 0.55, -0.045, 0.045)
-        let mShiftA = clamp((midCount > 10 ? midA / midCount : 0) * 0.45, -0.038, 0.038)
-        let mShiftB = clamp((midCount > 10 ? midB / midCount : 0) * 0.45, -0.038, 0.038)
-        let hShiftA = clamp((highCount > 10 ? highA / highCount : 0) * 0.55, -0.045, 0.045)
-        let hShiftB = clamp((highCount > 10 ? highB / highCount : 0) * 0.55, -0.045, 0.045)
+        let sShiftA = clamp((shadowCount > 10 ? shadowA / shadowCount : 0) * 0.72, -0.068, 0.068)
+        let sShiftB = clamp((shadowCount > 10 ? shadowB / shadowCount : 0) * 0.72, -0.068, 0.068)
+        let mShiftA = clamp((midCount > 10 ? midA / midCount : 0) * 0.62, -0.058, 0.058)
+        let mShiftB = clamp((midCount > 10 ? midB / midCount : 0) * 0.62, -0.058, 0.058)
+        let hShiftA = clamp((highCount > 10 ? highA / highCount : 0) * 0.72, -0.068, 0.068)
+        let hShiftB = clamp((highCount > 10 ? highB / highCount : 0) * 0.72, -0.068, 0.068)
 
-        let contrastScale = clamp(0.86 + (stdL - 0.21) * 1.15, 0.82, 1.20)
-        let blackLift = clamp((meanL - 0.48) * 0.14, -0.025, 0.045)
-        let satScale = clamp(meanChroma / 0.058, 0.72, 1.32)
+        let contrastScale = clamp(0.84 + (stdL - 0.21) * 1.25, 0.78, 1.28)
+        let blackLift = clamp((meanL - 0.48) * 0.16, -0.030, 0.052)
+        let satScale = clamp(meanChroma / 0.056, 0.68, 1.38)
 
-        let dim = 33
+        let dim = 25
         let denom = Float(dim - 1)
         var cubeLines: [String] = [
             "# ZeroSharpenCam Custom Style LUT",
