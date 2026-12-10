@@ -46,6 +46,7 @@ struct PhotoGalleryView: View {
     @State private var activePagerTargetID: UUID? = nil
 
     @State private var albumPickerItems: [PhotosPickerItem] = []
+    @State private var showAlbumPicker = false
     @State private var showDeniedAlert = false
     @State private var showBatchDeleteDialog = false
     @State private var batchSharePayload: ShareSheetPayload? = nil
@@ -144,18 +145,21 @@ struct PhotoGalleryView: View {
                 }
 
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    if !cam.galleryItems.isEmpty {
-                        Button(isSelectionMode ? settings.tr("完成", "Done") : settings.tr("多選", "Select")) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                isSelectionMode.toggle()
-                                if !isSelectionMode {
-                                    selectedIDs.removeAll()
-                                }
+                    // 永遠保留在工具列中（空相簿時隱藏），避免第一次加入相片時工具列結構改變、
+                    // 連帶打斷正在收起的系統相片選擇器而把整個相簿一起帶走
+                    Button(isSelectionMode ? settings.tr("完成", "Done") : settings.tr("多選", "Select")) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isSelectionMode.toggle()
+                            if !isSelectionMode {
+                                selectedIDs.removeAll()
                             }
                         }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(isSelectionMode ? .yellow : .white)
                     }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(isSelectionMode ? .yellow : .white)
+                    .opacity(cam.galleryItems.isEmpty ? 0 : 1)
+                    .allowsHitTesting(!cam.galleryItems.isEmpty)
+                    .accessibilityHidden(cam.galleryItems.isEmpty)
 
                     if !isSelectionMode {
                         addAlbumPhotoToolbarControl
@@ -175,6 +179,12 @@ struct PhotoGalleryView: View {
                     )
                 }
             }
+            .photosPicker(
+                isPresented: $showAlbumPicker,
+                selection: $albumPickerItems,
+                maxSelectionCount: 8,
+                matching: .images
+            )
             .onAppear {
                 settings.refreshAllPermissions()
                 cam.hydratePersistedGalleryFromPhotoKit()
@@ -394,11 +404,9 @@ struct PhotoGalleryView: View {
     private var addAlbumPhotoToolbarControl: some View {
         switch settings.photoPermission {
         case .authorized, .limited:
-            PhotosPicker(
-                selection: $albumPickerItems,
-                maxSelectionCount: 8,
-                matching: .images
-            ) {
+            Button {
+                showAlbumPicker = true
+            } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "plus")
                         .symbolRenderingMode(.monochrome)
