@@ -30,17 +30,7 @@ struct SettingsView: View {
 
                 // 2. 基本相片設定
                 Section {
-                    Picker(settings.tr("觀景窗顯示方式", "Viewfinder Display"), selection: Binding(
-                        get: { settings.displayMode },
-                        set: { newMode in
-                            settings.displayMode = newMode
-                            cam.renderer.setDisplayMode(newMode)
-                        }
-                    )) {
-                        ForEach(ViewfinderDisplayMode.allCases) { mode in
-                            Text(mode.title(lang: settings.language)).tag(mode)
-                        }
-                    }
+                    ViewfinderModePicker(settings: settings, cam: cam)
 
                     Toggle(settings.tr("同畫面焦段裁切框線 (旁軸模式)", "In-Frame Focal Crop Lines"), isOn: Binding(
                         get: { settings.showFocalFramelineInPlace },
@@ -59,6 +49,8 @@ struct SettingsView: View {
                     ))
 
                     Toggle(settings.tr("顯示電子水平儀", "Show Horizon Level"), isOn: $settings.showHorizonLevel)
+
+                    Toggle(settings.tr("九宮格構圖線", "Composition Grid"), isOn: $settings.showGridLines)
 
                     Picker(settings.tr("預設儲存格式", "Default Format"), selection: Binding(
                         get: { cam.saveFormat },
@@ -95,8 +87,6 @@ struct SettingsView: View {
                     Toggle(settings.tr("畫面顯示即時位置", "Show Live Location"), isOn: $settings.showLiveLocation)
 
                     Toggle(settings.tr("相片與影片寫入 GPS 座標", "Embed GPS Location"), isOn: $settings.embedLocationEXIF)
-
-                    Toggle(settings.tr("九宮格構圖線", "Composition Grid"), isOn: $settings.showGridLines)
 
                     Toggle(settings.tr("觸覺震動回饋", "Haptic Feedback"), isOn: $settings.hapticsEnabled)
                 } header: {
@@ -323,6 +313,26 @@ private struct PermissionRow: View {
                 }
             }
             .padding(.vertical, 2)
+        }
+    }
+}
+
+/// 獨立成子視圖：只觀察 settings，不觀察 cam。
+/// cam 會持續發布即時畫面/直方圖等狀態，若整個 Form 跟著重繪，
+/// 開啟中的 Picker 會被反覆重建而造成灰白閃爍。
+private struct ViewfinderModePicker: View {
+    @ObservedObject var settings: AppSettingsStore
+    let cam: CameraEngine   // 刻意不用 @ObservedObject
+
+    var body: some View {
+        Picker(settings.tr("觀景窗顯示方式", "Viewfinder Display"), selection: $settings.displayMode) {
+            ForEach(ViewfinderDisplayMode.allCases) { mode in
+                Text(mode.title(lang: settings.language)).tag(mode)
+            }
+        }
+        .pickerStyle(.menu)
+        .onChange(of: settings.displayMode) { newMode in
+            cam.renderer.setDisplayMode(newMode)
         }
     }
 }

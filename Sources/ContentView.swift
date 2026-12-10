@@ -21,7 +21,6 @@ struct ContentView: View {
     @State private var showFilterMenu = false
     @State private var showSettingsSheet = false
     @State private var showGallerySheet = false
-    @State private var galleryShouldStayOpen = false
     @Environment(\.scenePhase) private var scenePhase
     // 長按上下／左右滑動微調狀態
     @State private var scrubbingManualParam: ManualParameter? = nil
@@ -93,22 +92,11 @@ struct ContentView: View {
                 lang: settings.language
             )
             consumePendingLaunchMode()
-            restoreGalleryIfInterrupted()
         }
         .onChange(of: scenePhase) { phase in
             cam.setPerformanceThrottled(phase != .active)
             if phase == .active {
                 consumePendingLaunchMode()
-                if galleryShouldStayOpen && !showGallerySheet {
-                    showGallerySheet = true
-                }
-            }
-        }
-        .onChange(of: showGallerySheet) { isOpen in
-            // App 在前景時關閉相簿 = 使用者主動關閉；系統授權視窗期間被收掉則保留，回前景後重開
-            if !isOpen && scenePhase == .active {
-                galleryShouldStayOpen = false
-                UserDefaults.standard.removeObject(forKey: "zsc_gallery_open_at")
             }
         }
         .onOpenURL { url in
@@ -233,10 +221,7 @@ struct ContentView: View {
             SettingsView(settings: settings, cam: cam)
         }
         .sheet(isPresented: $showGallerySheet) {
-            PhotoGalleryView(cam: cam, settings: settings, onUserClose: {
-                galleryShouldStayOpen = false
-                UserDefaults.standard.removeObject(forKey: "zsc_gallery_open_at")
-            })
+            PhotoGalleryView(cam: cam, settings: settings)
         }
     }
 
@@ -245,14 +230,6 @@ struct ContentView: View {
         guard let mode = UserDefaults.standard.string(forKey: "zsc_pending_launch_mode") else { return }
         UserDefaults.standard.removeObject(forKey: "zsc_pending_launch_mode")
         cam.setCaptureMode(mode == "video" ? .video : .photo, lang: settings.language)
-    }
-
-    /// 若 App 在相簿開啟時被系統重啟（例如剛授權相簿），回來後直接停在相簿
-    private func restoreGalleryIfInterrupted() {
-        let ts = UserDefaults.standard.double(forKey: "zsc_gallery_open_at")
-        guard ts > 0, Date().timeIntervalSince1970 - ts < 180, !showGallerySheet else { return }
-        galleryShouldStayOpen = true
-        showGallerySheet = true
     }
 
     private func syncSettingsToEngine() {
@@ -1461,8 +1438,6 @@ struct ContentView: View {
             // 左下角：單一「相片集」入口（點擊檢視已拍相片集、授權加入相簿照片，點選目標相片後瀏覽資訊並進入編輯！）
             Button {
                 fireTickHaptic()
-                galleryShouldStayOpen = true
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "zsc_gallery_open_at")
                 showGallerySheet = true
             } label: {
                 if let latest = cam.lastCapturedPhoto {
