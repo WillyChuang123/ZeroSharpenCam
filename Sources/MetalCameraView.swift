@@ -170,7 +170,31 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
             let scaled = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let tx = (drawableSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
             let ty = (drawableSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y
-            composited = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).composited(over: blackBG)
+            let placedCrop = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty))
+
+            if boxRatio != nil {
+                // 取景框以外、固定框以內的區域：顯示同一張完整視野（與框內同比例、同中心，所以內容無縫銜接），
+                // 並蓋上半透明遮罩，效果與旁軸框線的「框外遮罩」一致，而不是純黑／純白
+                let boxRect = CGRect(
+                    x: (drawableSize.width - boxW) / 2.0,
+                    y: (drawableSize.height - boxH) / 2.0,
+                    width: boxW,
+                    height: boxH
+                )
+                let fullScaled = zoomedImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let ftx = (drawableSize.width - fullScaled.extent.width) / 2.0 - fullScaled.extent.origin.x
+                let fty = (drawableSize.height - fullScaled.extent.height) / 2.0 - fullScaled.extent.origin.y
+                let placedFull = fullScaled
+                    .transformed(by: CGAffineTransform(translationX: ftx, y: fty))
+                    .cropped(to: boxRect)
+                let mask = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.38)).cropped(to: boxRect)
+                let dimmedField = mask.composited(over: placedFull)
+                composited = placedCrop
+                    .composited(over: dimmedField)
+                    .composited(over: blackBG)
+            } else {
+                composited = placedCrop.composited(over: blackBG)
+            }
 
         case .fullScreenFill:
             let ext = zoomedImage.extent
