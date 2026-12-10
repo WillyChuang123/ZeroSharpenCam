@@ -37,6 +37,7 @@ enum GalleryFilterOption: String, CaseIterable, Identifiable {
 struct PhotoGalleryView: View {
     @ObservedObject var cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
+    var onUserClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedFilter: GalleryFilterOption = .all
@@ -135,6 +136,7 @@ struct PhotoGalleryView: View {
                         .foregroundColor(.yellow)
                     } else {
                         Button(settings.tr("返回相機", "Camera")) {
+                            onUserClose?()
                             dismiss()
                         }
                         .foregroundColor(.white)
@@ -222,8 +224,8 @@ struct PhotoGalleryView: View {
                 }
             } message: {
                 Text(settings.tr(
-                    "開啟「相簿讀寫權限」後，App 重開也能直接從系統相簿讀取您拍攝的作品（完全不複製檔案、0MB 額外空間消耗），並可匯入相簿照片編輯。",
-                    "Granting Photo Library access lets ZeroSharpenCam load your captured shots directly from iOS Photos across restarts with 0MB duplicate storage."
+                    "開啟「相簿讀寫權限」後，重開 App 也能看到你拍的照片，並可加入相簿照片來編輯。照片不會多佔手機空間。",
+                    "Allow Photo Library access to keep your shots after restarting the app and to add photos for editing. No extra storage is used."
                 ))
             }
         }
@@ -271,8 +273,8 @@ struct PhotoGalleryView: View {
                 .foregroundColor(.yellow)
 
             Text(settings.tr(
-                "授權「完整相簿讀取」即可於重開 App 後持續查看已拍作品（直接連結系統相簿，0MB 重複佔用空間）",
-                "Allow Photo access to keep shots visible across restarts (linked directly to iOS Photos, 0MB duplicate storage)"
+                "允許相簿存取，重開 App 後仍能看到拍過的照片（不會多佔空間）",
+                "Allow Photo access to keep your shots after restarting (no extra storage)."
             ))
             .font(.system(size: 10.5))
             .foregroundColor(.white.opacity(0.86))
@@ -451,8 +453,8 @@ struct PhotoGalleryView: View {
             .foregroundColor(.white.opacity(0.85))
 
             Text(settings.tr(
-                "本 App 採用零重複空間架構：相片直接儲存於 iOS 系統相簿並透過輕量索引連結，不會佔用雙倍手機容量。",
-                "Zero-duplicate storage: photos live in iOS Photos and are linked by lightweight IDs without consuming extra space."
+                "照片只存在系統相簿，App 直接讀取，不會多佔一份空間。",
+                "Photos are stored only in iOS Photos and read from there, so no extra space is used."
             ))
             .font(.system(size: 11.5))
             .foregroundColor(.gray)
@@ -1008,7 +1010,7 @@ private struct GalleryMetadataInfoSheet: View {
                     }
                     GalleryInfoRow(
                         label: settings.tr("儲存模式", "Storage Mode"),
-                        value: settings.tr("連結系統相簿 (0MB 重複空間)", "PhotoKit Linked (0MB Copy)")
+                        value: settings.tr("存於系統相簿", "Stored in iOS Photos")
                     )
                     GalleryInfoRow(label: settings.tr("廣色域空間", "Color Space"), value: "Display P3")
                 }

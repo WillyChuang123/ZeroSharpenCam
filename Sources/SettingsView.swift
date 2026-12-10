@@ -41,7 +41,6 @@ struct SettingsView: View {
                             Text(mode.title(lang: settings.language)).tag(mode)
                         }
                     }
-                    .id("display_\(settings.languageRaw)")
 
                     Toggle(settings.tr("同畫面焦段裁切框線 (旁軸模式)", "In-Frame Focal Crop Lines"), isOn: Binding(
                         get: { settings.showFocalFramelineInPlace },
@@ -81,7 +80,6 @@ struct SettingsView: View {
                             Text(q.title(lang: settings.language)).tag(q)
                         }
                     }
-                    .id("jpegq_\(settings.languageRaw)")
 
                     Toggle(settings.tr("保留上次拍攝設定 (焦距/濾鏡/格式)", "Preserve Last Camera Settings"), isOn: Binding(
                         get: { settings.preserveLastCameraSettings },
@@ -105,8 +103,8 @@ struct SettingsView: View {
                     Text(settings.tr("基本相片設定", "Photo Settings"))
                 } footer: {
                     Text(settings.tr(
-                        "純 Bayer RAW 固定為 12MP 原生感光解析度（0.0 銳化 / 0.0 局部色調映射）。「保留上次拍攝設定」會將您上次使用的等效焦距、濾鏡、比例與格式 100% 儲存於手機本機沙盒，絕不外傳。",
-                        "Pure Bayer RAW captures 12MP native data (0.0 sharpening / 0.0 local tone mapping). 'Preserve Last Camera Settings' stores your focal length, LUT, ratio, and format 100% locally on device."
+                        "RAW 固定為 12MP 原始解析度，不加任何銳化。「保留上次拍攝設定」只會把焦距、濾鏡、比例與格式記在這支手機上，不會外傳。",
+                        "RAW is fixed at 12MP with no sharpening. "Preserve Last Camera Settings" only remembers your focal length, filter, ratio and format on this phone."
                     ))
                 }
 
@@ -149,7 +147,6 @@ struct SettingsView: View {
                             Text(codec.title(lang: settings.language)).tag(codec)
                         }
                     }
-                    .id("vcodec_\(settings.languageRaw)")
 
                     Toggle(settings.tr("標準光學防手震", "Video Stabilization"), isOn: Binding(
                         get: { settings.videoStabilization },
@@ -219,8 +216,8 @@ struct SettingsView: View {
                     Text(settings.tr("系統授權與隱私保護", "Permissions & Privacy"))
                 } footer: {
                     Text(settings.tr(
-                        "100% 離線本機運算：本 App 無任何網路連線程式碼，所有相片、音訊、GPS 與自訂風格檔皆受 iOS 沙盒加密保護，絕不上傳雲端。",
-                        "100% On-Device Processing: Zero network requests. All photos, audio, GPS, and style LUTs stay encrypted inside your iOS sandbox."
+                        "全程在手機上運算，App 不會連網，也不會上傳你的相片、聲音或位置。",
+                        "Everything runs on your phone. The app never goes online or uploads your photos, audio or location."
                     ))
                 }
 
@@ -240,7 +237,7 @@ struct SettingsView: View {
                                 Text(settings.tr("操作手勢教學與 iPhone 捷徑設置", "Gesture Guide & Quick-Launch Shortcuts"))
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
-                                Text(settings.tr("RAW 驗證、無限濾鏡捲軸、動作按鈕與鎖定畫面教學", "RAW check, infinite LUT dial, Action Button & Lock Screen"))
+                                Text(settings.tr("手勢操作、動作按鈕與快速開啟相機", "Gestures, Action Button & quick camera launch"))
                                     .font(.system(size: 11))
                                     .foregroundColor(.gray)
                             }

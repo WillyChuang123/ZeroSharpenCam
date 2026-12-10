@@ -13,7 +13,7 @@ struct TutorialGuideView: View {
             VStack(spacing: 0) {
                 Picker("", selection: $selectedSection) {
                     Text(settings.tr("手勢與功能教學", "Controls & RAW Guide")).tag(0)
-                    Text(settings.tr("實體鍵與捷徑秒開", "Hardware Button & Shortcuts")).tag(1)
+                    Text(settings.tr("實體按鈕與快速開啟", "Buttons & Quick Launch")).tag(1)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -50,15 +50,15 @@ struct TutorialGuideView: View {
         VStack(spacing: 14) {
             GuideCard(
                 icon: "checkmark.seal.fill",
-                title: settings.tr("1. 如何確認拍到純 Bayer RAW？", "1. Verify Pure Bayer RAW Capture"),
+                title: settings.tr("1. 如何確認拍到 RAW？", "1. How to Confirm a RAW Shot"),
                 bullets: [
                     settings.tr(
                         "點選下方快捷毛玻璃列的格式按鈕切換「JPG / DNG / R+J」。當選為 DNG 或 R+J 時，快門外圈會變為琥珀金色，存進 iOS 原生相簿後左上角會直接顯示「RAW」標章。",
                         "Tap the format button in the lower control bar to cycle JPG / DNG / R+J. In DNG or R+J mode, the shutter ring turns gold and iOS Photos displays an official RAW badge."
                     ),
                     settings.tr(
-                        "即使選用「JPG」，底層依然是先擷取 12MP 純 Bayer RAW 並將銳化與亮度降噪設為 0.0 後顯影直出。拍完可點左下角相片集檢視 RGGB 感光元件驗證代碼。",
-                        "Even in JPG mode, the engine captures 12MP pure Bayer RAW first, sets sharpening & luminance NR to 0.0, and develops in Display P3."
+                        "就算選「JPG」，App 也是先拍 12MP 的 RAW，再關掉銳化與降噪後輸出，所以畫面不會被手機演算法加強。",
+                        "Even in JPG mode, the app shoots a 12MP RAW first, then outputs it with sharpening and noise reduction turned off."
                     )
                 ]
             )
@@ -95,11 +95,11 @@ struct TutorialGuideView: View {
 
             GuideCard(
                 icon: "slider.horizontal.below.rectangle",
-                title: settings.tr("4. 零重複空間相簿、左右滑動比對與專業暗房", "4. Zero-Copy Gallery, Swipe Compare & Pro Darkroom"),
+                title: settings.tr("4. 相片集與暗房編輯", "4. Gallery & Darkroom"),
                 bullets: [
                     settings.tr(
-                        "相片集直接連結 iOS 系統相簿 PHAsset 索引，重開 App 永久保留拍攝紀錄且「零重複佔用手機容量」；支援「全部 / RAW / JPG / 匯入」快速篩選、批次多選分享與刪除，放大檢視時可左右滑動快速比對上下張。",
-                        "Gallery links directly to iOS Photos via PHAsset IDs — persisting across app restarts with zero duplicate storage. Includes ALL/RAW/JPG/Imported filters, multi-select, and left/right swipe comparison."
+                        "照片只存在系統相簿，App 直接讀取，重開後仍看得到，也不會多佔手機空間。可用「全部 / RAW / JPG / 匯入」篩選、多選分享或刪除，放大檢視時左右滑動即可比對前後張。",
+                        "Photos are stored only in iOS Photos and read from there, so they stay after restarting and use no extra space. Filter by All / RAW / JPG / Imported, multi-select to share or delete, and swipe left/right to compare shots."
                     ),
                     settings.tr(
                         "內建專業暗房全面升級：支援「RGB / R / G / B 色彩曲線」、「8 色相 HSL 混色器」、「銀鹽顆粒預設集（細緻 100 / 經典 400 / 粗獷 1600）」以及無黑邊「垂直 / 水平立體梯形校正」。",
@@ -110,65 +110,65 @@ struct TutorialGuideView: View {
         }
     }
 
-    // MARK: - 分頁 2：iPhone 相機控制滑動變焦 / 動作按鈕 / 鎖定畫面捷徑指南
+    // MARK: - 分頁 2：實體按鈕與快速開啟
     private var shortcutSetupCards: some View {
         VStack(spacing: 14) {
             GuideCard(
-                icon: "camera.aperture",
-                title: settings.tr("實體「相機控制鍵」滑動調焦距與快門 (iPhone 16 / 17+)", "Physical Camera Control Sliding Zoom & Shutter (iPhone 16+)"),
+                icon: "bolt.circle.fill",
+                title: settings.tr("動作按鈕 (iPhone 15 Pro 以上)", "Action Button (iPhone 15 Pro+)"),
                 bullets: [
                     settings.tr(
-                        "ZeroSharpenCam 已原生整合 iOS 18+ 硬體「相機控制鍵 (Camera Control)」電容觸控滑軌：拍攝時輕按側邊相機鍵即可喚出「焦距 (mm)」與「曝光補償 (EV)」硬體滑桿，像原生相機一樣手指左右滑動無段變焦、全按直接觸發純 Bayer RAW 快門！",
-                        "Natively integrates iOS 18+ hardware Camera Control capacitive sliders: lightly press and slide your finger on the side Camera Control button to smoothly zoom 35mm focal length or EV, and full-press to capture Pure Bayer RAW!"
+                        "1. 打開 iPhone「設定」→「動作按鈕」，往左滑到「捷徑」。",
+                        "1. Open iPhone Settings → Action Button, and swipe to \"Shortcut\"."
                     ),
                     settings.tr(
-                        "在 iOS 17.2+ 機型上，按壓音量鍵或側邊快門鍵亦會透過硬體事件直連快門，不會誤觸系統音量條。",
-                        "On iOS 17.2+, physical volume/shutter presses also trigger hardware capture directly without changing media volume."
+                        "2. 點「選擇捷徑」，在清單找到 ZeroSharpenCam，選「Photo Mode」(拍照) 或「Video Mode」(錄影)。不用自己建立捷徑。",
+                        "2. Tap \"Choose a Shortcut\", find ZeroSharpenCam and pick \"Photo Mode\" or \"Video Mode\". No need to build one yourself."
+                    ),
+                    settings.tr(
+                        "3. 之後長按動作按鈕就會直接開啟相機。",
+                        "3. Press and hold the Action Button to open the camera."
                     )
                 ]
             )
 
             GuideCard(
-                icon: "bolt.circle.fill",
-                title: settings.tr("方式 A：iPhone 動作按鈕秒開 (15 Pro 以上)", "Option A: iPhone Action Button (15 Pro+)"),
+                icon: "camera.aperture",
+                title: settings.tr("相機控制鍵 (iPhone 16 以上)", "Camera Control (iPhone 16+)"),
                 bullets: [
                     settings.tr(
-                        "1. 先打開 iOS「捷徑 (Shortcuts)」App → 點右上角「+」→ 加入動作「開啟 App」→ 選擇「ZeroSharpenCam」並儲存。",
-                        "1. Open iOS 'Shortcuts' app → tap '+' → add 'Open App' action → choose 'ZeroSharpenCam' and save."
+                        "App 開啟後，輕按相機控制鍵可用手指左右滑動調整焦距與曝光補償，按下去即拍照。",
+                        "Once the app is open, lightly press Camera Control and slide to change focal length or exposure. Press fully to shoot."
                     ),
                     settings.tr(
-                        "2. 前往 iOS「設定 → 動作按鈕」→ 滑動到「捷徑」→ 選擇剛建立的 ZeroSharpenCam 捷徑，長按側邊實體鍵即可一秒啟動相機！",
-                        "2. Go to iOS Settings → Action Button → swipe to 'Shortcut' → select your ZeroSharpenCam shortcut."
+                        "目前 iOS 只允許特定相機擴充的 App 設為「按一下開啟」，所以第三方 App 暫時不能指定給它。想快速開啟請用動作按鈕或鎖定畫面。",
+                        "iOS currently only lets camera-extension apps be set as the Camera Control launcher, so quick launch uses the Action Button or Lock Screen instead."
                     )
                 ]
             )
 
             GuideCard(
                 icon: "lock.iphone",
-                title: settings.tr("方式 B：鎖定畫面右下角相機鍵替換 (iOS 18+)", "Option B: Lock Screen Camera Button (iOS 18+)"),
+                title: settings.tr("鎖定畫面快速開啟 (iOS 18 以上)", "Lock Screen Quick Launch (iOS 18+)"),
                 bullets: [
                     settings.tr(
-                        "1. 在 iPhone 鎖定畫面長按空白處 → 點選底部「自訂」→ 選擇「鎖定畫面」。",
-                        "1. Long-press your iPhone Lock Screen → tap 'Customize' → choose 'Lock Screen'."
+                        "1. 長按鎖定畫面 →「自訂」→ 選「鎖定畫面」，點下方控制項的「+」。",
+                        "1. Long-press the Lock Screen → Customize → Lock Screen, then tap \"+\" on a control."
                     ),
                     settings.tr(
-                        "2. 點選右下角原廠相機圖示上的「—」移除 → 點擊「+」→ 搜尋「開啟 App」→ 選擇「ZeroSharpenCam」完成替換！",
-                        "2. Tap '—' on the bottom-right camera control → tap '+' → choose 'Open App' → select 'ZeroSharpenCam'."
+                        "2. 找到「捷徑」控制項，選擇 ZeroSharpenCam 的「Photo Mode」，完成。",
+                        "2. Choose the Shortcuts control and pick ZeroSharpenCam \"Photo Mode\"."
                     )
                 ]
             )
 
             GuideCard(
                 icon: "hand.point.up.left.fill",
-                title: settings.tr("方式 C：輕點機背兩下啟動 (全機型適用)", "Option C: Back Tap Quick Launch (All iPhones)"),
+                title: settings.tr("輕點機背兩下 (所有機型)", "Back Tap (All iPhones)"),
                 bullets: [
                     settings.tr(
-                        "1. 於「捷徑」App 建立開啟 ZeroSharpenCam 的捷徑。",
-                        "1. Create an 'Open ZeroSharpenCam' shortcut in the Shortcuts app."
-                    ),
-                    settings.tr(
-                        "2. 前往 iOS「設定 → 輔助使用 → 觸控 → 背面輕點 → 點兩下」，勾選該捷徑即可敲兩下機背開啟相機。",
-                        "2. Go to iOS Settings → Accessibility → Touch → Back Tap → Double Tap, and select your shortcut."
+                        "前往「設定 → 輔助使用 → 觸控 → 背面輕點 → 點兩下」，選 ZeroSharpenCam 的「Photo Mode」。",
+                        "Go to Settings → Accessibility → Touch → Back Tap → Double Tap and choose ZeroSharpenCam \"Photo Mode\"."
                     )
                 ]
             )

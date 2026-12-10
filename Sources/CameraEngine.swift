@@ -398,6 +398,7 @@ final class CameraEngine: NSObject, ObservableObject {
     nonisolated(unsafe) private var pendingTransitionPosition: AVCaptureDevice.Position? = nil
     nonisolated(unsafe) private var arrivedTransitionFrames: Int = 0
     nonisolated(unsafe) private var lastHistogramTimestamp: CFAbsoluteTime = 0
+    nonisolated(unsafe) var activeHistogramThrottled: Bool = false
     nonisolated(unsafe) private var hardwareFocalSliderStorage: AnyObject? = nil
     nonisolated(unsafe) private var hardwareFocalSliderBounds: ClosedRange<Float> = 13.0...120.0
     nonisolated(unsafe) private var hardwareEVSliderStorage: AnyObject? = nil
@@ -1653,7 +1654,8 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - 電子水平儀與橫向 UI 自動旋轉 (CoreMotion 免額外權限、100% 本機感測)
     private func startMotionAndHorizonTracking() {
         guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
-        motionManager.deviceMotionUpdateInterval = 1.0 / 28.0
+        // 省電與減少發燒：12Hz 已足以追蹤水平儀，原本 28Hz 會讓介面頻繁重繪
+        motionManager.deviceMotionUpdateInterval = 1.0 / 12.0
         motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let g = motion?.gravity else { return }
             let gx = g.x, gy = g.y, gz = g.z
@@ -1685,8 +1687,25 @@ final class CameraEngine: NSObject, ObservableObject {
         // 找出距離最近的 90° 基準軸 (-180, -90, 0, 90, 180)
         let nearestCardinal = (rawAngleDeg / 90.0).rounded() * 90.0
         let tilt = max(-30.0, min(30.0, rawAngleDeg - nearestCardinal))
-        horizonTiltDegrees = horizonTiltDegrees * 0.65 + tilt * 0.35
-        isHorizonLevel = abs(horizonTiltDegrees) <= 0.85
+        let newTilt = horizonTiltDegrees * 0.65 + tilt * 0.35
+        // 變化很小時不更新，避免整個介面不斷重繪
+        if abs(newTilt - horizonTiltDegrees) > 0.12 {
+            horizonTiltDegrees = newTilt
+        }
+        let levelNow = abs(horizonTiltDegrees) <= 0.85
+        if levelNow != isHorizonLevel {
+            isHorizonLevel = levelNow
+        }
+    }
+
+    /// App 不在前景時停止感測器，回到前景再恢復（減少耗電與發燒）
+    func setPerformanceThrottled(_ throttled: Bool) {
+        activeHistogramThrottled = throttled
+        if throttled {
+            motionManager.stopDeviceMotionUpdates()
+        } else {
+            startMotionAndHorizonTracking()
+        }
     }
 
     // MARK: - 零重複空間 PhotoKit 相片集索引持久化（App 僅存 PHAsset localIdentifier，重開即可完整載入且 0MB 額外空間）
@@ -2604,12 +2623,18 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
 
         // 3. 節流計算 32-bin 即時亮度直方圖 (~7fps, GPU CIAreaHistogram 僅 512 bytes，完全不影響 60fps 預覽)
         let nowTS = CFAbsoluteTimeGetCurrent()
-        if activeHistogramEnabled && (nowTS - lastHistogramTimestamp) >= 0.14 {
+        if activeHistogramEnabled && !activeHistogramThrottled && (nowTS - lastHistogramTimestamp) >= 0.3 {
             lastHistogramTimestamp = nowTS
-            let ext = image.extent
+            // 先縮到約 160px 寬再統計，計算量不到原本的 1%
+            let fullExt = image.extent
+            let hScale = min(1.0, 160.0 / max(1.0, fullExt.width))
+            let histSource = hScale < 1.0
+                ? image.transformed(by: CGAffineTransform(scaleX: hScale, y: hScale))
+                : image
+            let ext = histSource.extent
             if ext.width > 16, ext.height > 16,
                let histFilter = CIFilter(name: "CIAreaHistogram", parameters: [
-                   kCIInputImageKey: image,
+                   kCIInputImageKey: histSource,
                    kCIInputExtentKey: CIVector(cgRect: ext),
                    "inputCount": 32,
                    "inputScale": 1.0

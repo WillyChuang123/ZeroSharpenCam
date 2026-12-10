@@ -115,64 +115,120 @@ enum PermissionState: Sendable {
 
 @MainActor
 final class AppSettingsStore: NSObject, ObservableObject {
-    @AppStorage("appLanguage") var languageRaw: String = AppLanguage.zhHant.rawValue {
-        didSet { objectWillChange.send() }
+    @Published var languageRaw: String = AppSettingsStore.loadString("appLanguage", AppLanguage.zhHant.rawValue) {
+        didSet {
+            UserDefaults.standard.set(languageRaw, forKey: "appLanguage")
+        }
     }
 
-    @AppStorage("viewfinderDisplayMode") var displayModeRaw: String = ViewfinderDisplayMode.cropFit.rawValue {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("jpegQuality") var jpegQualityRaw: String = JpegQualityOption.high.rawValue {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("showLiveLocation") var showLiveLocation: Bool = false {
+    @Published var displayModeRaw: String = AppSettingsStore.loadString("viewfinderDisplayMode", ViewfinderDisplayMode.cropFit.rawValue) {
         didSet {
-            objectWillChange.send()
+            UserDefaults.standard.set(displayModeRaw, forKey: "viewfinderDisplayMode")
+        }
+    }
+
+    @Published var jpegQualityRaw: String = AppSettingsStore.loadString("jpegQuality", JpegQualityOption.high.rawValue) {
+        didSet {
+            UserDefaults.standard.set(jpegQualityRaw, forKey: "jpegQuality")
+        }
+    }
+
+    @Published var showLiveLocation: Bool = AppSettingsStore.loadBool("showLiveLocation", false) {
+        didSet {
+            UserDefaults.standard.set(showLiveLocation, forKey: "showLiveLocation")
             syncLocationTracking()
         }
     }
-    @AppStorage("embedLocationEXIF") var embedLocationEXIF: Bool = true {
+
+    @Published var embedLocationEXIF: Bool = AppSettingsStore.loadBool("embedLocationEXIF", true) {
         didSet {
-            objectWillChange.send()
+            UserDefaults.standard.set(embedLocationEXIF, forKey: "embedLocationEXIF")
             syncLocationTracking()
         }
     }
-    @AppStorage("showGridLines") var showGridLines: Bool = true {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("showLiveHistogram") var showLiveHistogram: Bool = true {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("showHorizonLevel") var showHorizonLevel: Bool = true {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("showFocalFramelineInPlace") var showFocalFramelineInPlace: Bool = false {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("hapticsEnabled") var hapticsEnabled: Bool = true {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("mirrorFrontPhoto") var mirrorFrontPhoto: Bool = true {
-        didSet { objectWillChange.send() }
-    }
-    @AppStorage("preserveLastCameraSettings") var preserveLastCameraSettings: Bool = true {
-        didSet { objectWillChange.send() }
+
+    @Published var showGridLines: Bool = AppSettingsStore.loadBool("showGridLines", true) {
+        didSet {
+            UserDefaults.standard.set(showGridLines, forKey: "showGridLines")
+        }
     }
 
-    @AppStorage("videoResolution") var videoResolutionRaw: String = VideoResolutionOption.uhd4K.rawValue {
-        didSet { objectWillChange.send() }
+    @Published var showLiveHistogram: Bool = AppSettingsStore.loadBool("showLiveHistogram", true) {
+        didSet {
+            UserDefaults.standard.set(showLiveHistogram, forKey: "showLiveHistogram")
+        }
     }
-    @AppStorage("videoFPS") var videoFPSRaw: Int = VideoFPSOption.fps30.rawValue {
-        didSet { objectWillChange.send() }
+
+    @Published var showHorizonLevel: Bool = AppSettingsStore.loadBool("showHorizonLevel", true) {
+        didSet {
+            UserDefaults.standard.set(showHorizonLevel, forKey: "showHorizonLevel")
+        }
     }
-    @AppStorage("videoCodec") var videoCodecRaw: String = VideoCodecOption.hevc.rawValue {
-        didSet { objectWillChange.send() }
+
+    @Published var showFocalFramelineInPlace: Bool = AppSettingsStore.loadBool("showFocalFramelineInPlace", false) {
+        didSet {
+            UserDefaults.standard.set(showFocalFramelineInPlace, forKey: "showFocalFramelineInPlace")
+        }
     }
-    @AppStorage("videoStabilization") var videoStabilization: Bool = false {
-        didSet { objectWillChange.send() }
+
+    @Published var hapticsEnabled: Bool = AppSettingsStore.loadBool("hapticsEnabled", true) {
+        didSet {
+            UserDefaults.standard.set(hapticsEnabled, forKey: "hapticsEnabled")
+        }
     }
-    @AppStorage("recordAudio") var recordAudio: Bool = true {
-        didSet { objectWillChange.send() }
+
+    @Published var mirrorFrontPhoto: Bool = AppSettingsStore.loadBool("mirrorFrontPhoto", true) {
+        didSet {
+            UserDefaults.standard.set(mirrorFrontPhoto, forKey: "mirrorFrontPhoto")
+        }
+    }
+
+    @Published var preserveLastCameraSettings: Bool = AppSettingsStore.loadBool("preserveLastCameraSettings", true) {
+        didSet {
+            UserDefaults.standard.set(preserveLastCameraSettings, forKey: "preserveLastCameraSettings")
+        }
+    }
+
+    @Published var videoResolutionRaw: String = AppSettingsStore.loadString("videoResolution", VideoResolutionOption.uhd4K.rawValue) {
+        didSet {
+            UserDefaults.standard.set(videoResolutionRaw, forKey: "videoResolution")
+        }
+    }
+
+    @Published var videoFPSRaw: Int = AppSettingsStore.loadInt("videoFPS", VideoFPSOption.fps30.rawValue) {
+        didSet {
+            UserDefaults.standard.set(videoFPSRaw, forKey: "videoFPS")
+        }
+    }
+
+    @Published var videoCodecRaw: String = AppSettingsStore.loadString("videoCodec", VideoCodecOption.hevc.rawValue) {
+        didSet {
+            UserDefaults.standard.set(videoCodecRaw, forKey: "videoCodec")
+        }
+    }
+
+    @Published var videoStabilization: Bool = AppSettingsStore.loadBool("videoStabilization", false) {
+        didSet {
+            UserDefaults.standard.set(videoStabilization, forKey: "videoStabilization")
+        }
+    }
+
+    @Published var recordAudio: Bool = AppSettingsStore.loadBool("recordAudio", true) {
+        didSet {
+            UserDefaults.standard.set(recordAudio, forKey: "recordAudio")
+        }
+    }
+
+    private static func loadBool(_ key: String, _ fallback: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key) == nil ? fallback : UserDefaults.standard.bool(forKey: key)
+    }
+
+    private static func loadString(_ key: String, _ fallback: String) -> String {
+        UserDefaults.standard.string(forKey: key) ?? fallback
+    }
+
+    private static func loadInt(_ key: String, _ fallback: Int) -> Int {
+        UserDefaults.standard.object(forKey: key) == nil ? fallback : UserDefaults.standard.integer(forKey: key)
     }
 
     @Published var cameraPermission: PermissionState = .notDetermined
