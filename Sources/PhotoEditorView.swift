@@ -4,6 +4,7 @@ import Metal
 import Photos
 import PhotosUI
 import UIKit
+import Vision
 
 private struct SendableCIImageBox: @unchecked Sendable {
     let ciImage: CIImage
@@ -252,6 +253,8 @@ struct PhotoEditParameters: Equatable, Sendable {
     var saturation: Float = 1.0
     var warmthKelvin: Float = 5200
     var vignette: Float = 0.0
+    var underwaterStrength: Float = 0.0  // 0.0 ... 1.0 水下一鍵補色
+    var underwaterSubjectMode: Bool = false  // 主體優先（Vision 遮罩）
 
     // 濾鏡與 3D LUT
     var selectedLUT: LUTItem? = nil
@@ -285,7 +288,8 @@ struct PhotoEditParameters: Equatable, Sendable {
         abs(shadows) > 0.01 ||
         abs(saturation - 1.0) > 0.01 ||
         abs(warmthKelvin - 5200) > 25 ||
-        vignette > 0.01
+        vignette > 0.01 ||
+        underwaterStrength > 0.01
     }
 
     nonisolated var hasActiveCurves: Bool {
@@ -338,7 +342,7 @@ struct PhotoEditParameters: Equatable, Sendable {
 
 // MARK: - 5. 純 GPU 零二次銳化暗房影像管線
 private enum PhotoEditPipeline {
-    nonisolated(unsafe) static let sharedCIContext: CIContext = {
+    static let sharedCIContext: CIContext = {
         if let dev = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: dev, options: [
                 .workingColorSpace: CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB(),
@@ -348,8 +352,60 @@ private enum PhotoEditPipeline {
         return CIContext(options: [.useSoftwareRenderer: false])
     }()
 
-    static func applyEdits(to input: CIImage, params: PhotoEditParameters) -> CIImage {
+    /// iOS 17+ Vision 前景主體遮罩（全程本機離線運算），回傳與輸入同尺寸的 0~1 灰階遮罩
+    @available(iOS 17.0, *)
+    static func makeSubjectMask(from source: CIImage) -> CIImage? {
+        let req = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(ciImage: source, options: [:])
+        do {
+            try handler.perform([req])
+            guard let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
+            let buf = try obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler)
+            return CIImage(cvPixelBuffer: buf)
+        } catch {
+            return nil
+        }
+    }
+
+    /// 主體優先：主體完整補色，背景只保留約 35% 補色維持水藍氛圍
+    private static func applyUnderwaterWithMask(
+        to img: CIImage,
+        strength: Float,
+        mask: CIImage
+    ) -> CIImage {
+        let ext = img.extent
+        let subject = applyUnderwaterCorrection(to: img, strength: strength)
+        let background = applyUnderwaterCorrection(to: img, strength: strength * 0.35)
+
+        let mExt = mask.extent
+        guard mExt.width > 1, mExt.height > 1 else { return subject }
+        var m = mask
+            .transformed(by: CGAffineTransform(translationX: -mExt.origin.x, y: -mExt.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: ext.width / mExt.width, y: ext.height / mExt.height))
+        // 羽化邊緣避免主體輪廓出現色塊
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(m.clampedToExtent(), forKey: kCIInputImageKey)
+            blur.setValue(max(ext.width, ext.height) * 0.004, forKey: kCIInputRadiusKey)
+            if let o = blur.outputImage { m = o.cropped(to: CGRect(origin: .zero, size: ext.size)) }
+        }
+        guard let blend = CIFilter(name: "CIBlendWithMask") else { return subject }
+        blend.setValue(subject, forKey: kCIInputImageKey)
+        blend.setValue(background, forKey: kCIInputBackgroundImageKey)
+        blend.setValue(m, forKey: kCIInputMaskImageKey)
+        return blend.outputImage?.cropped(to: ext) ?? subject
+    }
+
+    static func applyEdits(to input: CIImage, params: PhotoEditParameters, subjectMask: CIImage? = nil) -> CIImage {
         var img = normalizeOrigin(input)
+
+        // 0. 水下補色（於原始構圖空間處理，遮罩才能對齊；之後的旋轉與裁切會一併套用）
+        if params.underwaterStrength > 0.01 {
+            if params.underwaterSubjectMode, let subjectMask {
+                img = applyUnderwaterWithMask(to: img, strength: params.underwaterStrength, mask: subjectMask)
+            } else {
+                img = applyUnderwaterCorrection(to: img, strength: params.underwaterStrength)
+            }
+        }
 
         // 1. 90° 旋轉
         for _ in 0..<(params.quarterTurns % 4) {
@@ -376,7 +432,7 @@ private enum PhotoEditPipeline {
             img = normalizeOrigin(img)
         }
 
-        // 4. 基礎光影與白平衡
+        // 4b. 基礎光影與白平衡
         if abs(params.exposureEV) > 0.01, let f = CIFilter(name: "CIExposureAdjust") {
             f.setValue(img, forKey: kCIInputImageKey)
             f.setValue(params.exposureEV, forKey: "inputEV")
@@ -459,6 +515,55 @@ private enum PhotoEditPipeline {
         }
 
         return img
+    }
+
+    private static func applyUnderwaterCorrection(to input: CIImage, strength: Float) -> CIImage {
+        let s = max(0.0, min(1.0, strength))
+        let ext = input.extent
+        guard ext.width > 1, ext.height > 1,
+              let avgFilter = CIFilter(name: "CIAreaAverage") else { return input }
+        avgFilter.setValue(input, forKey: kCIInputImageKey)
+        avgFilter.setValue(CIVector(cgRect: ext), forKey: kCIInputExtentKey)
+        guard let avgImage = avgFilter.outputImage else { return input }
+
+        var px = [Float](repeating: 0, count: 4)
+        sharedCIContext.render(
+            avgImage,
+            toBitmap: &px,
+            rowBytes: 16,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBAf,
+            colorSpace: nil
+        )
+        let avgR = max(0.02, px[0])
+        let avgG = max(0.02, px[1])
+        let avgB = max(0.02, px[2])
+
+        // 紅光增益上限 5x，避免深水區放大雜訊；藍光只做輕微壓制
+        let targetRedGain = max(1.0, min(5.0, avgG / avgR))
+        let targetBlueGain = max(0.75, min(1.2, avgG / avgB))
+        let gR = CGFloat(1.0 + (targetRedGain - 1.0) * s)
+        let gB = CGFloat(1.0 + (targetBlueGain - 1.0) * s * 0.6)
+
+        var out = input
+        if let m = CIFilter(name: "CIColorMatrix") {
+            m.setValue(out, forKey: kCIInputImageKey)
+            m.setValue(CIVector(x: gR, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            m.setValue(CIVector(x: 0, y: 1, z: 0, w: 0), forKey: "inputGVector")
+            m.setValue(CIVector(x: 0, y: 0, z: gB, w: 0), forKey: "inputBVector")
+            m.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            m.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBiasVector")
+            if let o = m.outputImage { out = o }
+        }
+
+        // 去霧感：水中散射造成的低對比，輕微提升對比與飽和
+        if let c = CIFilter(name: "CIColorControls") {
+            c.setValue(out, forKey: kCIInputImageKey)
+            c.setValue(1.0 + 0.14 * s, forKey: kCIInputContrastKey)
+            c.setValue(1.0 + 0.10 * s, forKey: kCIInputSaturationKey)
+            if let o = c.outputImage { out = o }
+        }
+        return out.cropped(to: ext)
     }
 
     private static func normalizeOrigin(_ img: CIImage) -> CIImage {
@@ -724,8 +829,8 @@ private enum PhotoEditPipeline {
         return (r1 + m, g1 + m, b1 + m)
     }
 
-    static func encodeJPEG(ciImage: CIImage, params: PhotoEditParameters, quality: CGFloat) -> Data? {
-        let finalCI = applyEdits(to: ciImage, params: params)
+    static func encodeJPEG(ciImage: CIImage, params: PhotoEditParameters, quality: CGFloat, subjectMask: CIImage? = nil) -> Data? {
+        let finalCI = applyEdits(to: ciImage, params: params, subjectMask: subjectMask)
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         return sharedCIContext.jpegRepresentation(
             of: finalCI,
@@ -805,11 +910,13 @@ private enum AdjustParameterKey: String, CaseIterable, Identifiable {
     case warmth
     case saturation
     case vignette
+    case underwater
 
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
+        case .underwater: return "water.waves"
         case .exposure: return "plusminus.circle"
         case .contrast: return "circle.lefthalf.filled"
         case .highlights: return "sun.max"
@@ -822,6 +929,7 @@ private enum AdjustParameterKey: String, CaseIterable, Identifiable {
 
     func title(lang: AppLanguage) -> String {
         switch self {
+        case .underwater: return lang == .zhHant ? "水下補色" : "Underwater"
         case .exposure: return lang == .zhHant ? "曝光" : "Exposure"
         case .contrast: return lang == .zhHant ? "對比" : "Contrast"
         case .highlights: return lang == .zhHant ? "高光" : "Highlights"
@@ -987,6 +1095,8 @@ struct PhotoEditorView: View {
     @State private var renderedPreview: UIImage? = nil
     @State private var originalPreview: UIImage? = nil
     @State private var isRawSource = false
+    @State private var subjectMaskCI: CIImage? = nil
+    @State private var isGeneratingMask = false
 
     @State private var params = PhotoEditParameters()
     @State private var activeTab: EditorTab = .lut
@@ -1411,6 +1521,29 @@ struct PhotoEditorView: View {
 
             activeAdjustSlider
 
+            if activeAdjustKey == .underwater {
+                Button {
+                    toggleSubjectMode()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isGeneratingMask {
+                            ProgressView().scaleEffect(0.7)
+                        } else {
+                            Image(systemName: params.underwaterSubjectMode ? "checkmark.circle.fill" : "person.crop.circle.dashed")
+                                .symbolRenderingMode(.monochrome)
+                        }
+                        Text(settings.tr("主體優先（背景保留水藍）", "Subject First (keep blue water)"))
+                            .font(.system(size: 11.5, weight: .bold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(params.underwaterSubjectMode ? Color.cyan.opacity(0.28) : Color.white.opacity(0.09))
+                    .foregroundColor(params.underwaterSubjectMode ? .cyan : .white.opacity(0.85))
+                    .clipShape(Capsule())
+                }
+                .disabled(isGeneratingMask)
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 9) {
                     ForEach(AdjustParameterKey.allCases) { key in
@@ -1439,6 +1572,11 @@ struct PhotoEditorView: View {
     @ViewBuilder
     private var activeAdjustSlider: some View {
         switch activeAdjustKey {
+        case .underwater:
+            Slider(value: Binding(
+                get: { params.underwaterStrength },
+                set: { params.underwaterStrength = $0; updatePreviewImage() }
+            ), in: 0.0...1.0).tint(.cyan)
         case .exposure:
             Slider(value: Binding(
                 get: { params.exposureEV },
@@ -1928,7 +2066,46 @@ struct PhotoEditorView: View {
         }
     }
 
+    private func toggleSubjectMode() {
+        if params.underwaterSubjectMode {
+            params.underwaterSubjectMode = false
+            updatePreviewImage()
+            return
+        }
+        if subjectMaskCI != nil {
+            params.underwaterSubjectMode = true
+            updatePreviewImage()
+            return
+        }
+        guard #available(iOS 17.0, *), let base = previewSourceCI, !isGeneratingMask else {
+            showTemporaryBanner(settings.tr("此功能需要 iOS 17 以上", "Requires iOS 17+"))
+            return
+        }
+        isGeneratingMask = true
+        let box = SendableCIImageBox(ciImage: base)
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) { () -> SendableCIImageBox? in
+                guard let m = PhotoEditPipeline.makeSubjectMask(from: box.ciImage) else { return nil }
+                // 先渲染成點陣圖，避免之後重複觸發 Vision 運算
+                let ctx = PhotoEditPipeline.sharedCIContext
+                if let cg = ctx.createCGImage(m, from: m.extent) {
+                    return SendableCIImageBox(ciImage: CIImage(cgImage: cg))
+                }
+                return SendableCIImageBox(ciImage: m)
+            }.value
+            isGeneratingMask = false
+            if let result {
+                subjectMaskCI = result.ciImage
+                params.underwaterSubjectMode = true
+                updatePreviewImage()
+            } else {
+                showTemporaryBanner(settings.tr("未偵測到明確主體", "No clear subject found"))
+            }
+        }
+    }
+
     private func setWorkingCIBuffers(_ fullCI: CIImage) {
+        subjectMaskCI = nil
         fullSourceCI = fullCI
         let ext = fullCI.extent
         let maxDim = max(ext.width, ext.height)
@@ -1946,7 +2123,7 @@ struct PhotoEditorView: View {
 
     private func updatePreviewImage() {
         guard let base = previewSourceCI else { return }
-        let processed = PhotoEditPipeline.applyEdits(to: base, params: params)
+        let processed = PhotoEditPipeline.applyEdits(to: base, params: params, subjectMask: subjectMaskCI)
         renderedPreview = renderUIImage(from: processed)
     }
 
@@ -1964,11 +2141,12 @@ struct PhotoEditorView: View {
         let quality = settings.jpegQuality.compressionValue
         let lang = settings.language
         let ciBox = SendableCIImageBox(ciImage: full)
+        let maskBox = subjectMaskCI.map { SendableCIImageBox(ciImage: $0) }
         let wasRaw = isRawSource
 
         Task { @MainActor in
             let jpegData = await Task.detached(priority: .userInitiated) {
-                PhotoEditPipeline.encodeJPEG(ciImage: ciBox.ciImage, params: currentParams, quality: quality)
+                PhotoEditPipeline.encodeJPEG(ciImage: ciBox.ciImage, params: currentParams, quality: quality, subjectMask: maskBox?.ciImage)
             }.value
 
             guard let jpegData, let editedUI = UIImage(data: jpegData) else {
@@ -2021,6 +2199,7 @@ struct PhotoEditorView: View {
 
     private func formattedAdjustReadout(for key: AdjustParameterKey) -> String {
         switch key {
+        case .underwater: return String(format: "%.0f%%", params.underwaterStrength * 100)
         case .exposure: return String(format: "%+.2f EV", params.exposureEV)
         case .contrast: return String(format: "%+.0f%%", (params.contrast - 1.0) * 100)
         case .highlights: return String(format: "%.0f%%", params.highlights * 100)
