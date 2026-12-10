@@ -43,6 +43,24 @@ struct SettingsView: View {
                     }
                     .id("display_\(settings.languageRaw)")
 
+                    Toggle(settings.tr("同畫面焦段裁切框線 (旁軸模式)", "In-Frame Focal Crop Lines"), isOn: Binding(
+                        get: { settings.showFocalFramelineInPlace },
+                        set: { enabled in
+                            settings.showFocalFramelineInPlace = enabled
+                            cam.renderer.setFramelineMode(enabled)
+                        }
+                    ))
+
+                    Toggle(settings.tr("顯示即時亮度直方圖", "Show Live Histogram"), isOn: Binding(
+                        get: { settings.showLiveHistogram },
+                        set: { enabled in
+                            settings.showLiveHistogram = enabled
+                            cam.activeHistogramEnabled = enabled
+                        }
+                    ))
+
+                    Toggle(settings.tr("顯示電子水平儀", "Show Horizon Level"), isOn: $settings.showHorizonLevel)
+
                     Picker(settings.tr("預設儲存格式", "Default Format"), selection: Binding(
                         get: { cam.saveFormat },
                         set: { cam.setSaveFormat($0, lang: settings.language, showHint: true) }

@@ -3,13 +3,52 @@ import Photos
 import PhotosUI
 import UIKit
 
+enum GalleryFilterOption: String, CaseIterable, Identifiable {
+    case all
+    case raw
+    case jpg
+    case imported
+
+    var id: String { rawValue }
+
+    func title(lang: AppLanguage) -> String {
+        switch self {
+        case .all: return lang == .zhHant ? "全部" : "All"
+        case .raw: return "RAW"
+        case .jpg: return "JPG"
+        case .imported: return lang == .zhHant ? "匯入照片" : "Imported"
+        }
+    }
+
+    func matches(_ item: CapturedPhotoSummary) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .raw:
+            return !item.isVideo && (item.isTrueRaw || item.formatLabel == "DNG" || item.formatLabel == "RAW")
+        case .jpg:
+            return !item.isVideo && !item.isImportedFromAlbum && !item.isTrueRaw && item.formatLabel != "DNG"
+        case .imported:
+            return item.isImportedFromAlbum
+        }
+    }
+}
+
 struct PhotoGalleryView: View {
     @ObservedObject var cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedFilter: GalleryFilterOption = .all
+    @State private var isSelectionMode = false
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var activePagerTargetID: UUID? = nil
+
     @State private var albumPickerItems: [PhotosPickerItem] = []
     @State private var showDeniedAlert = false
+    @State private var showBatchDeleteDialog = false
+    @State private var batchSharePayload: ShareSheetPayload? = nil
+    @State private var isPreparingBatchShare = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 4),
@@ -17,57 +56,164 @@ struct PhotoGalleryView: View {
         GridItem(.flexible(), spacing: 4)
     ]
 
+    private var filteredItems: [CapturedPhotoSummary] {
+        cam.galleryItems.filter { selectedFilter.matches($0) }
+    }
+
     var body: some View {
         NavigationStack {
-            ZStack {
+            ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
 
-                if cam.galleryItems.isEmpty {
-                    emptyGalleryPlaceholder
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 4) {
-                            ForEach(cam.galleryItems) { item in
-                                NavigationLink {
-                                    GalleryZoomPhotoView(
-                                        initialSummary: item,
-                                        cam: cam,
-                                        settings: settings
-                                    )
-                                } label: {
-                                    galleryGridCell(item)
+                VStack(spacing: 8) {
+                    // 1. 快速篩選膠囊列 (全部 / RAW / JPG / 匯入照片)
+                    filterCapsuleStrip
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+
+                    // 2. 零重複空間持久化授權提示橫幅（當尚未授予相簿讀取權限時提醒使用者）
+                    if settings.photoPermission != .authorized && settings.photoPermission != .limited {
+                        zeroCopyPersistenceBanner
+                            .padding(.horizontal, 12)
+                    }
+
+                    // 3. 網格內容
+                    if filteredItems.isEmpty {
+                        Spacer()
+                        emptyGalleryPlaceholder
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: 4) {
+                                ForEach(filteredItems) { item in
+                                    Button {
+                                        if isSelectionMode {
+                                            toggleSelection(item.id)
+                                        } else {
+                                            activePagerTargetID = item.id
+                                        }
+                                    } label: {
+                                        galleryGridCell(item)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
+                            .padding(6)
+                            .padding(.bottom, isSelectionMode ? 76 : 12)
                         }
-                        .padding(6)
                     }
                 }
+
+                // 4. 多選模式底部批次工具列 (批次分享 / 批次移除)
+                if isSelectionMode {
+                    batchSelectionBottomBar
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                        .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
+                }
             }
-            .navigationTitle(settings.tr("相片集", "Gallery"))
+            .navigationTitle(
+                isSelectionMode
+                    ? settings.tr("已選取 \(selectedIDs.count) 項", "\(selectedIDs.count) Selected")
+                    : settings.tr("相片集", "Gallery")
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button(settings.tr("返回相機", "Camera")) {
-                        dismiss()
+                    if isSelectionMode {
+                        Button(
+                            selectedIDs.count == filteredItems.count && !filteredItems.isEmpty
+                                ? settings.tr("取消全選", "Deselect All")
+                                : settings.tr("全選", "Select All")
+                        ) {
+                            if selectedIDs.count == filteredItems.count {
+                                selectedIDs.removeAll()
+                            } else {
+                                selectedIDs = Set(filteredItems.map(\.id))
+                            }
+                        }
+                        .foregroundColor(.yellow)
+                    } else {
+                        Button(settings.tr("返回相機", "Camera")) {
+                            dismiss()
+                        }
+                        .foregroundColor(.white)
                     }
-                    .foregroundColor(.white)
                 }
 
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    addAlbumPhotoToolbarControl
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if !cam.galleryItems.isEmpty {
+                        Button(isSelectionMode ? settings.tr("完成", "Done") : settings.tr("多選", "Select")) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isSelectionMode.toggle()
+                                if !isSelectionMode {
+                                    selectedIDs.removeAll()
+                                }
+                            }
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(isSelectionMode ? .yellow : .white)
+                    }
+
+                    if !isSelectionMode {
+                        addAlbumPhotoToolbarControl
+                    }
+                }
+            }
+            .navigationDestination(isPresented: Binding(
+                get: { activePagerTargetID != nil },
+                set: { if !$0 { activePagerTargetID = nil } }
+            )) {
+                if let startID = activePagerTargetID {
+                    GalleryPagerZoomView(
+                        itemsSnapshot: filteredItems,
+                        initialID: startID,
+                        cam: cam,
+                        settings: settings
+                    )
                 }
             }
             .onAppear {
                 settings.refreshAllPermissions()
+                cam.hydratePersistedGalleryFromPhotoKit()
             }
             .task(id: albumPickerItems) {
                 guard !albumPickerItems.isEmpty else { return }
                 for pickerItem in albumPickerItems {
                     if let data = try? await pickerItem.loadTransferable(type: Data.self) {
-                        cam.importLibraryPhotoToGallery(data: data, lang: settings.language)
+                        cam.importLibraryPhotoToGallery(
+                            data: data,
+                            assetIdentifier: pickerItem.itemIdentifier,
+                            lang: settings.language
+                        )
                     }
                 }
                 albumPickerItems = []
+            }
+            .confirmationDialog(
+                settings.tr("移除已選取的 \(selectedIDs.count) 張相片", "Remove \(selectedIDs.count) Selected Items"),
+                isPresented: $showBatchDeleteDialog,
+                titleVisibility: .visible
+            ) {
+                Button(settings.tr("僅從 App 清單移除（保留系統相簿原檔）", "Remove from App List Only")) {
+                    let targets = cam.galleryItems.filter { selectedIDs.contains($0.id) }
+                    cam.removeGalleryItems(targets, deleteFromSystemPhotos: false)
+                    selectedIDs.removeAll()
+                    isSelectionMode = false
+                }
+                Button(settings.tr("同時從 iPhone 系統相簿刪除", "Also Delete from iOS Photos"), role: .destructive) {
+                    let targets = cam.galleryItems.filter { selectedIDs.contains($0.id) }
+                    cam.removeGalleryItems(targets, deleteFromSystemPhotos: true)
+                    selectedIDs.removeAll()
+                    isSelectionMode = false
+                }
+                Button(settings.tr("取消", "Cancel"), role: .cancel) {}
+            }
+            .sheet(item: $batchSharePayload, onDismiss: {
+                cleanupTempShareFiles()
+            }) { payload in
+                ActivityShareSheet(items: payload.items)
+                    .ignoresSafeArea()
             }
             .alert(settings.tr("需要相簿讀取權限", "Photo Access Required"), isPresented: $showDeniedAlert) {
                 Button(settings.tr("取消", "Cancel"), role: .cancel) {}
@@ -76,28 +222,185 @@ struct PhotoGalleryView: View {
                 }
             } message: {
                 Text(settings.tr(
-                    "請先於 iOS 系統設定開啟「相簿讀寫權限」，即可將手機相簿中的照片加入此處編輯與提取風格。",
-                    "Please grant Photo Library access in iOS Settings to add photos from your album."
+                    "開啟「相簿讀寫權限」後，App 重開也能直接從系統相簿讀取您拍攝的作品（完全不複製檔案、0MB 額外空間消耗），並可匯入相簿照片編輯。",
+                    "Granting Photo Library access lets ZeroSharpenCam load your captured shots directly from iOS Photos across restarts with 0MB duplicate storage."
                 ))
             }
         }
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - 需先獲得相簿授權方可從系統相簿新增照片
+    // MARK: - 快速篩選列
+    private var filterCapsuleStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(GalleryFilterOption.allCases) { opt in
+                    let isSel = (selectedFilter == opt)
+                    let count = cam.galleryItems.filter { opt.matches($0) }.count
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            selectedFilter = opt
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(opt.title(lang: settings.language))
+                                .font(.system(size: 12, weight: .bold))
+                            Text("\(count)")
+                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(isSel ? Color.black.opacity(0.18) : Color.white.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(isSel ? Color.yellow : Color.white.opacity(0.1))
+                        .foregroundColor(isSel ? .black : .white)
+                        .clipShape(Capsule())
+                    }
+                }
+            }
+        }
+    }
+
+    private var zeroCopyPersistenceBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.badge.checkmark")
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.yellow)
+
+            Text(settings.tr(
+                "授權「完整相簿讀取」即可於重開 App 後持續查看已拍作品（直接連結系統相簿，0MB 重複佔用空間）",
+                "Allow Photo access to keep shots visible across restarts (linked directly to iOS Photos, 0MB duplicate storage)"
+            ))
+            .font(.system(size: 10.5))
+            .foregroundColor(.white.opacity(0.86))
+            .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            Button {
+                if settings.photoPermission == .notDetermined {
+                    Task { @MainActor in
+                        _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                        settings.refreshAllPermissions()
+                        cam.hydratePersistedGalleryFromPhotoKit()
+                    }
+                } else {
+                    showDeniedAlert = true
+                }
+            } label: {
+                Text(settings.tr("授權", "Allow"))
+                    .font(.system(size: 11, weight: .bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.yellow)
+                    .foregroundColor(.black)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var batchSelectionBottomBar: some View {
+        HStack(spacing: 14) {
+            Button {
+                shareSelectedBatch()
+            } label: {
+                HStack(spacing: 6) {
+                    if isPreparingBatchShare {
+                        ProgressView().tint(.black)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                            .symbolRenderingMode(.monochrome)
+                    }
+                    Text(settings.tr("分享 (\(selectedIDs.count))", "Share (\(selectedIDs.count))"))
+                        .fontWeight(.bold)
+                }
+                .font(.system(size: 13))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(selectedIDs.isEmpty ? Color.white.opacity(0.12) : Color.yellow)
+                .foregroundColor(selectedIDs.isEmpty ? .gray : .black)
+                .clipShape(Capsule())
+            }
+            .disabled(selectedIDs.isEmpty || isPreparingBatchShare)
+
+            Button(role: .destructive) {
+                showBatchDeleteDialog = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "trash")
+                        .symbolRenderingMode(.monochrome)
+                    Text(settings.tr("移除 (\(selectedIDs.count))", "Remove (\(selectedIDs.count))"))
+                        .fontWeight(.bold)
+                }
+                .font(.system(size: 13))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(selectedIDs.isEmpty ? Color.white.opacity(0.12) : Color.red.opacity(0.24))
+                .foregroundColor(selectedIDs.isEmpty ? .gray : .red)
+                .clipShape(Capsule())
+            }
+            .disabled(selectedIDs.isEmpty)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.6))
+    }
+
+    private func toggleSelection(_ id: UUID) {
+        if selectedIDs.contains(id) {
+            selectedIDs.remove(id)
+        } else {
+            selectedIDs.insert(id)
+        }
+    }
+
+    private func shareSelectedBatch() {
+        let targets = cam.galleryItems.filter { selectedIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        isPreparingBatchShare = true
+
+        Task { @MainActor in
+            var shareItems: [Any] = []
+            let tmpDir = FileManager.default.temporaryDirectory
+            for (idx, item) in targets.enumerated() {
+                if let data = await cam.loadFullImageData(for: item) {
+                    let ext = (item.formatLabel == "DNG" || item.isTrueRaw) ? "DNG" : "JPG"
+                    let url = tmpDir.appendingPathComponent("ZSC_SHARE_\(Int(item.timestamp.timeIntervalSince1970))_\(idx).\(ext)")
+                    try? FileManager.default.removeItem(at: url)
+                    if (try? data.write(to: url, options: .atomic)) != nil {
+                        shareItems.append(url)
+                        continue
+                    }
+                }
+                shareItems.append(item.previewImage)
+            }
+            isPreparingBatchShare = false
+            if !shareItems.isEmpty {
+                batchSharePayload = ShareSheetPayload(items: shareItems)
+            }
+        }
+    }
+
     @ViewBuilder
     private var addAlbumPhotoToolbarControl: some View {
         switch settings.photoPermission {
         case .authorized, .limited:
             PhotosPicker(
                 selection: $albumPickerItems,
-                maxSelectionCount: 6,
+                maxSelectionCount: 8,
                 matching: .images
             ) {
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     Image(systemName: "plus")
                         .symbolRenderingMode(.monochrome)
-                    Text(settings.tr("加入相片", "Add Photos"))
+                    Text(settings.tr("加入", "Add"))
                 }
                 .font(.system(size: 13, weight: .bold))
                 .foregroundColor(.yellow)
@@ -108,12 +411,13 @@ struct PhotoGalleryView: View {
                 Task { @MainActor in
                     _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
                     settings.refreshAllPermissions()
+                    cam.hydratePersistedGalleryFromPhotoKit()
                 }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     Image(systemName: "lock")
                         .symbolRenderingMode(.monochrome)
-                    Text(settings.tr("授權加入相片", "Allow Photos"))
+                    Text(settings.tr("授權", "Allow"))
                 }
                 .font(.system(size: 12, weight: .bold))
                 .foregroundColor(.yellow)
@@ -123,33 +427,34 @@ struct PhotoGalleryView: View {
             Button {
                 showDeniedAlert = true
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "plus")
-                        .symbolRenderingMode(.monochrome)
-                    Text(settings.tr("加入相片", "Add Photos"))
-                }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.gray)
+                Image(systemName: "plus")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.gray)
             }
         }
     }
 
     private var emptyGalleryPlaceholder: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             Image(systemName: "photo.on.rectangle")
                 .symbolRenderingMode(.monochrome)
-                .font(.system(size: 40, weight: .light))
-                .foregroundColor(.white.opacity(0.45))
+                .font(.system(size: 38, weight: .light))
+                .foregroundColor(.white.opacity(0.42))
 
-            Text(settings.tr("尚無已拍攝的相片", "No Captured Photos Yet"))
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(.white.opacity(0.85))
+            Text(
+                selectedFilter == .all
+                    ? settings.tr("尚無相片", "No Photos Yet")
+                    : settings.tr("此分類尚無相片", "No Photos in This Filter")
+            )
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(.white.opacity(0.85))
 
             Text(settings.tr(
-                "拍攝後的 DNG 底片、套用濾鏡相片與暗房編輯成品皆會顯示於此；點擊照片即可直接雙指放大檢視細節、分享或編輯。",
-                "Captured DNG RAWs, LUT JPEGs, and edited photos appear here. Tap any photo to pinch-to-zoom, share, or edit."
+                "本 App 採用零重複空間架構：相片直接儲存於 iOS 系統相簿並透過輕量索引連結，不會佔用雙倍手機容量。",
+                "Zero-duplicate storage: photos live in iOS Photos and are linked by lightweight IDs without consuming extra space."
             ))
-            .font(.system(size: 12))
+            .font(.system(size: 11.5))
             .foregroundColor(.gray)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 36)
@@ -158,6 +463,7 @@ struct PhotoGalleryView: View {
 
     private func galleryGridCell(_ item: CapturedPhotoSummary) -> some View {
         let showLUTTag = !item.isVideo && item.lutName != "OFF" && item.lutName != "RAW" && item.lutName != "原圖"
+        let isSelected = selectedIDs.contains(item.id)
 
         return GeometryReader { geo in
             ZStack(alignment: .bottomLeading) {
@@ -166,6 +472,7 @@ struct PhotoGalleryView: View {
                     .scaledToFill()
                     .frame(width: geo.size.width, height: geo.size.width)
                     .clipped()
+                    .opacity(isSelectionMode && !isSelected ? 0.68 : 1.0)
 
                 HStack(spacing: 3) {
                     if item.isVideo {
@@ -179,55 +486,122 @@ struct PhotoGalleryView: View {
                 }
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
-                .background(Color.black.opacity(0.75))
+                .background(Color.black.opacity(0.76))
                 .foregroundColor(item.formatLabel == "DNG" ? .orange : .yellow)
                 .clipShape(Capsule())
                 .padding(5)
+
+                if isSelectionMode {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundColor(isSelected ? .yellow : .white.opacity(0.85))
+                                .shadow(color: .black.opacity(0.5), radius: 3)
+                                .padding(6)
+                        }
+                        Spacer()
+                    }
+                }
             }
         }
         .aspectRatio(1.0, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(isSelected ? Color.yellow : Color.clear, lineWidth: 2.2)
+        )
+    }
+
+    fileprivate func cleanupTempShareFiles() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
+        for url in urls where url.lastPathComponent.hasPrefix("ZSC_SHARE_") {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }
 
-// MARK: - 點擊相片直接進入全螢幕放大檢視器 (雙指縮放 + 雙擊放大 + 底部原生分享 / 編輯 / 資訊 / 刪除)
-private struct GalleryZoomPhotoView: View {
-    let initialSummary: CapturedPhotoSummary
+// MARK: - 全螢幕放大檢視 + 左右滑動上下張翻頁比對器（移除重複右上資訊鈕，統一整合於下方工具列）
+private struct GalleryPagerZoomView: View {
+    @State private var pages: [CapturedPhotoSummary]
+    @State private var activeID: UUID
     let cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var currentSummary: CapturedPhotoSummary
+    @State private var highResCache: [UUID: UIImage] = [:]
     @State private var showOverlayChrome = true
     @State private var showInfoSheet = false
-    @State private var showEditorCover = false
+    @State private var showDeleteDialog = false
+    @State private var editorPayload: EditorLaunchPayload? = nil
     @State private var sharePayload: ShareSheetPayload? = nil
+    @State private var isLoadingFullAsset = false
 
-    init(initialSummary: CapturedPhotoSummary, cam: CameraEngine, settings: AppSettingsStore) {
-        self.initialSummary = initialSummary
+    init(
+        itemsSnapshot: [CapturedPhotoSummary],
+        initialID: UUID,
+        cam: CameraEngine,
+        settings: AppSettingsStore
+    ) {
+        _pages = State(initialValue: itemsSnapshot)
+        _activeID = State(initialValue: initialID)
         self.cam = cam
         self.settings = settings
-        _currentSummary = State(initialValue: initialSummary)
+    }
+
+    private var currentItem: CapturedPhotoSummary? {
+        pages.first(where: { $0.id == activeID }) ?? pages.first
+    }
+
+    private var currentPositionText: String {
+        guard let idx = pages.firstIndex(where: { $0.id == activeID }) else { return "" }
+        return "\(idx + 1) / \(pages.count)"
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // 核心：原生 UIScrollView 高幀率雙指無段放大 (1x ~ 6x) 與雙擊放大檢視器
-            ZoomablePhotoScrollView(image: currentSummary.previewImage) {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showOverlayChrome.toggle()
+            if !pages.isEmpty {
+                // 原生分頁 TabView：1x 狀態下左右滑動直接切換上下張快速比對 DNG / JPG；雙指放大後於單張內自由平移！
+                TabView(selection: $activeID) {
+                    ForEach(pages) { page in
+                        ZoomablePhotoScrollView(
+                            image: highResCache[page.id] ?? page.previewImage
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showOverlayChrome.toggle()
+                            }
+                        }
+                        .ignoresSafeArea()
+                        .tag(page.id)
+                        .task {
+                            if highResCache[page.id] == nil,
+                               let hi = await cam.loadHighResDisplayImage(for: page) {
+                                highResCache[page.id] = hi
+                            }
+                        }
+                    }
                 }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
 
-            // 上下懸浮毛玻璃工具列（單擊照片可隨時隱藏以全螢幕檢視顆粒與細節）
-            if showOverlayChrome {
+            if isLoadingFullAsset {
+                ProgressView()
+                    .tint(.yellow)
+                    .padding(16)
+                    .background(.ultraThinMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+
+            if showOverlayChrome, let active = currentItem {
                 VStack {
                     Spacer()
 
-                    bottomFloatingActionToolbar
+                    bottomFloatingActionToolbar(for: active)
                         .padding(.horizontal, 20)
                         .padding(.bottom, 18)
                 }
@@ -237,58 +611,76 @@ private struct GalleryZoomPhotoView: View {
         .navigationTitle(headerBadgeTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(showOverlayChrome ? .visible : .hidden, for: .navigationBar)
+        // 右上角僅顯示簡潔張數索引 (如 2 / 8)，不再重複放置資訊按鈕！
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button {
-                    showInfoSheet = true
-                } label: {
-                    Image(systemName: "info.circle")
-                        .symbolRenderingMode(.monochrome)
-                        .foregroundColor(.white)
-                }
+                Text(currentPositionText)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
             }
         }
         .sheet(isPresented: $showInfoSheet) {
-            GalleryMetadataInfoSheet(summary: currentSummary, settings: settings)
-                .presentationDetents([.medium, .large])
-                .preferredColorScheme(.dark)
+            if let active = currentItem {
+                GalleryMetadataInfoSheet(summary: active, settings: settings)
+                    .presentationDetents([.medium, .large])
+                    .preferredColorScheme(.dark)
+            }
         }
         .sheet(item: $sharePayload, onDismiss: {
-            cleanupTempShareFiles()
+            let tmp = FileManager.default.temporaryDirectory
+            if let urls = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                for u in urls where u.lastPathComponent.hasPrefix("ZSC_SHARE_") {
+                    try? FileManager.default.removeItem(at: u)
+                }
+            }
         }) { payload in
             ActivityShareSheet(items: payload.items)
                 .ignoresSafeArea()
         }
-        .fullScreenCover(isPresented: $showEditorCover) {
+        .confirmationDialog(
+            settings.tr("移除此相片", "Remove Photo"),
+            isPresented: $showDeleteDialog,
+            titleVisibility: .visible
+        ) {
+            Button(settings.tr("僅從 App 清單移除（保留系統相簿原檔）", "Remove from App List Only")) {
+                deleteCurrentPage(alsoFromSystemPhotos: false)
+            }
+            Button(settings.tr("同時從 iPhone 系統相簿刪除", "Also Delete from iOS Photos"), role: .destructive) {
+                deleteCurrentPage(alsoFromSystemPhotos: true)
+            }
+            Button(settings.tr("取消", "Cancel"), role: .cancel) {}
+        }
+        .fullScreenCover(item: $editorPayload) { payload in
             PhotoEditorView(
                 cam: cam,
                 settings: settings,
-                initialImage: currentSummary.previewImage,
-                initialRawData: currentSummary.rawImageData,
+                initialImage: payload.previewImage,
+                initialRawData: payload.rawData,
                 onSavedEditedSummary: { newlyEdited in
-                    // 編輯儲存後立即切換顯示最新成品，同時原本的 DNG 也完整保留在相片集清單中！
-                    currentSummary = newlyEdited
+                    pages.insert(newlyEdited, at: 0)
+                    activeID = newlyEdited.id
                 }
             )
         }
     }
 
     private var headerBadgeTitle: String {
-        var parts: [String] = [currentSummary.formatLabel]
-        if let focal = currentSummary.focalLengthText {
+        guard let cur = currentItem else { return "" }
+        var parts: [String] = [cur.formatLabel]
+        if let focal = cur.focalLengthText {
             parts.append(focal)
         }
-        if currentSummary.lutName != "OFF" && currentSummary.lutName != "RAW" && currentSummary.lutName != "原圖" {
-            parts.append(currentSummary.lutName)
+        if cur.lutName != "OFF" && cur.lutName != "RAW" && cur.lutName != "原圖" {
+            parts.append(cur.lutName)
         }
         return parts.joined(separator: " · ")
     }
 
-    private var bottomFloatingActionToolbar: some View {
+    private func bottomFloatingActionToolbar(for item: CapturedPhotoSummary) -> some View {
         HStack(spacing: 14) {
-            // 1. 原生系統分享 (AirDrop / LINE / 訊息 / 儲存到檔案，免額外權限)
+            // 1. 原生分享
             Button {
-                prepareAndPresentShareSheet()
+                prepareAndPresentShareSheet(for: item)
             } label: {
                 VStack(spacing: 3) {
                     Image(systemName: "square.and.arrow.up")
@@ -302,10 +694,10 @@ private struct GalleryZoomPhotoView: View {
                 .foregroundColor(.white)
             }
 
-            // 2. 進入暗房編輯
-            if !currentSummary.isVideo {
+            // 2. 暗房編輯（按需串流載入原始 DNG / JPG 資料）
+            if !item.isVideo {
                 Button {
-                    showEditorCover = true
+                    launchEditor(for: item)
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: "slider.horizontal.3")
@@ -322,7 +714,7 @@ private struct GalleryZoomPhotoView: View {
                 }
             }
 
-            // 3. 檢視光學與 RAW 驗證資訊
+            // 3. 單一光學與 RAW 驗證資訊入口（不與頂部重複）
             Button {
                 showInfoSheet = true
             } label: {
@@ -338,10 +730,9 @@ private struct GalleryZoomPhotoView: View {
                 .foregroundColor(.white)
             }
 
-            // 4. 從本次相片集移除
+            // 4. 移除選項
             Button(role: .destructive) {
-                cam.removeGalleryItem(currentSummary)
-                dismiss()
+                showDeleteDialog = true
             } label: {
                 VStack(spacing: 3) {
                     Image(systemName: "trash")
@@ -365,31 +756,66 @@ private struct GalleryZoomPhotoView: View {
         )
     }
 
-    private func prepareAndPresentShareSheet() {
-        let tmpDir = FileManager.default.temporaryDirectory
-        let stamp = Int(currentSummary.timestamp.timeIntervalSince1970)
-        if let rawData = currentSummary.rawImageData {
-            let ext = (currentSummary.formatLabel == "DNG" || currentSummary.isTrueRaw) ? "DNG" : "JPG"
-            let fileURL = tmpDir.appendingPathComponent("ZSC_SHARE_\(stamp).\(ext)")
-            try? FileManager.default.removeItem(at: fileURL)
-            if (try? rawData.write(to: fileURL, options: .atomic)) != nil {
-                sharePayload = ShareSheetPayload(items: [fileURL])
-                return
-            }
+    private func launchEditor(for item: CapturedPhotoSummary) {
+        if let inMem = item.rawImageData {
+            editorPayload = EditorLaunchPayload(
+                previewImage: highResCache[item.id] ?? item.previewImage,
+                rawData: inMem
+            )
+            return
         }
-        sharePayload = ShareSheetPayload(items: [currentSummary.previewImage])
+        isLoadingFullAsset = true
+        Task { @MainActor in
+            let loaded = await cam.loadFullImageData(for: item)
+            isLoadingFullAsset = false
+            editorPayload = EditorLaunchPayload(
+                previewImage: highResCache[item.id] ?? item.previewImage,
+                rawData: loaded
+            )
+        }
     }
 
-    private func cleanupTempShareFiles() {
-        let tmp = FileManager.default.temporaryDirectory
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
-        for url in urls where url.lastPathComponent.hasPrefix("ZSC_SHARE_") {
-            try? FileManager.default.removeItem(at: url)
+    private func prepareAndPresentShareSheet(for item: CapturedPhotoSummary) {
+        isLoadingFullAsset = true
+        Task { @MainActor in
+            let fullData = await cam.loadFullImageData(for: item)
+            isLoadingFullAsset = false
+            let tmpDir = FileManager.default.temporaryDirectory
+            let stamp = Int(item.timestamp.timeIntervalSince1970)
+            if let rawData = fullData {
+                let ext = (item.formatLabel == "DNG" || item.isTrueRaw) ? "DNG" : "JPG"
+                let fileURL = tmpDir.appendingPathComponent("ZSC_SHARE_\(stamp).\(ext)")
+                try? FileManager.default.removeItem(at: fileURL)
+                if (try? rawData.write(to: fileURL, options: .atomic)) != nil {
+                    sharePayload = ShareSheetPayload(items: [fileURL])
+                    return
+                }
+            }
+            sharePayload = ShareSheetPayload(items: [highResCache[item.id] ?? item.previewImage])
+        }
+    }
+
+    private func deleteCurrentPage(alsoFromSystemPhotos: Bool) {
+        guard let target = currentItem else { return }
+        let currentIdx = pages.firstIndex(where: { $0.id == target.id }) ?? 0
+        cam.removeGalleryItem(target, deleteFromSystemPhotos: alsoFromSystemPhotos)
+        pages.removeAll { $0.id == target.id }
+        if pages.isEmpty {
+            dismiss()
+        } else {
+            let nextIdx = min(currentIdx, pages.count - 1)
+            activeID = pages[nextIdx].id
         }
     }
 }
 
-// MARK: - 原生 UIScrollView 雙指無段放大 (1x ~ 6x) 與雙擊 2.8x 檢視器（採用 contentInset 置中，絕不在縮放中覆寫 frame）
+private struct EditorLaunchPayload: Identifiable {
+    let id = UUID()
+    let previewImage: UIImage
+    let rawData: Data?
+}
+
+// MARK: - 原生 UIScrollView 雙指無段放大 (1x ~ 6x) 與雙擊 2.8x 檢視器
 private struct ZoomablePhotoScrollView: UIViewRepresentable {
     let image: UIImage
     let onSingleTap: () -> Void
@@ -457,7 +883,6 @@ private final class NativePhotoZoomScrollView: UIScrollView, UIScrollViewDelegat
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 1, bounds.height > 1 else { return }
-        // 僅在視窗尺寸真正改變或剛換圖時重設基準尺寸，縮放與拖曳過程中絕不觸碰 imageView.frame！
         if bounds.size != lastLaidOutBoundsSize {
             lastLaidOutBoundsSize = bounds.size
             resetBaseImageLayout()
@@ -522,7 +947,7 @@ private final class NativePhotoZoomScrollView: UIScrollView, UIScrollViewDelegat
     }
 }
 
-// MARK: - iOS 原生分享面板 (免額外權限，支援 AirDrop / LINE / 儲存到檔案)
+// MARK: - iOS 原生分享面板
 private struct ShareSheetPayload: Identifiable {
     let id = UUID()
     let items: [Any]
@@ -538,7 +963,7 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - 光學與純 Bayer RAW 驗證資訊面板 (點選「資訊」彈出)
+// MARK: - 光學與純 Bayer RAW 驗證資訊面板
 private struct GalleryMetadataInfoSheet: View {
     let summary: CapturedPhotoSummary
     @ObservedObject var settings: AppSettingsStore
@@ -581,6 +1006,10 @@ private struct GalleryMetadataInfoSheet: View {
                             )
                         }
                     }
+                    GalleryInfoRow(
+                        label: settings.tr("儲存模式", "Storage Mode"),
+                        value: settings.tr("連結系統相簿 (0MB 重複空間)", "PhotoKit Linked (0MB Copy)")
+                    )
                     GalleryInfoRow(label: settings.tr("廣色域空間", "Color Space"), value: "Display P3")
                 }
                 .padding(16)

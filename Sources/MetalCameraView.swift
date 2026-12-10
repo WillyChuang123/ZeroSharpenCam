@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import MetalKit
 import CoreImage
 import UIKit
@@ -15,6 +16,7 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
     nonisolated(unsafe) private var targetEquivalentMM: CGFloat = 24.0
     nonisolated(unsafe) private var targetPortraitRatio: CGFloat = 3.0 / 4.0
     nonisolated(unsafe) private var displayMode: ViewfinderDisplayMode = .cropFit
+    nonisolated(unsafe) private var framelineModeEnabled: Bool = false
     nonisolated(unsafe) weak var previewLayer: CALayer?
     nonisolated(unsafe) var onPreviewLayerReady: (@Sendable () -> Void)?
     weak var mtkView: MTKView?
@@ -61,6 +63,15 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         }
     }
 
+    nonisolated func setFramelineMode(_ enabled: Bool) {
+        frameLock.lock()
+        framelineModeEnabled = enabled
+        frameLock.unlock()
+        Task { @MainActor [weak self] in
+            self?.mtkView?.setNeedsDisplay()
+        }
+    }
+
     nonisolated func updateFrame(_ image: CIImage, frameBaseMM: CGFloat = 24.0) {
         frameLock.lock()
         latestImage = image
@@ -81,6 +92,7 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         let targetMM = targetEquivalentMM
         let ratio = targetPortraitRatio
         let mode = displayMode
+        let showFramelineFullField = framelineModeEnabled
         frameLock.unlock()
 
         guard let rawImage,
@@ -92,8 +104,10 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         let drawableSize = view.drawableSize
         guard drawableSize.width > 1, drawableSize.height > 1 else { return }
 
-        // 依據「產生該幀之實體鏡頭實際基礎等效焦距 frameBaseMM」動態計算裁切倍率，徹底消除跨鏡頭切換時的忽大忽小割裂跳動！
-        let effectiveZoom = max(1.0, targetMM / max(10.0, frameBaseMM))
+        // 若開啟「同畫面焦段裁切框線 (旁軸模式)」，觀景窗維持實體鏡頭 1.0x 原生廣角視野，由上層 UI 繪製精準焦段框線；否則即時放大顯示裁切視野
+        let effectiveZoom = showFramelineFullField
+            ? 1.0
+            : max(1.0, targetMM / max(10.0, frameBaseMM))
         let zoomedImage = Self.centerZoomCrop(image: rawImage, zoomFactor: effectiveZoom, snapToIntegral: false)
         let blackBG = CIImage(color: CIColor.black).cropped(to: CGRect(origin: .zero, size: drawableSize))
         let composited: CIImage
@@ -181,12 +195,14 @@ struct MetalCameraView: UIViewRepresentable {
     var onPinchBegan: (() -> Void)? = nil
     var onPinchScaleChanged: ((CGFloat) -> Void)? = nil
     var onPinchEnded: (() -> Void)? = nil
+    var onHardwareCaptureTriggered: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onPinchBegan: onPinchBegan,
             onPinchScaleChanged: onPinchScaleChanged,
-            onPinchEnded: onPinchEnded
+            onPinchEnded: onPinchEnded,
+            onHardwareCaptureTriggered: onHardwareCaptureTriggered
         )
     }
 
@@ -205,6 +221,21 @@ struct MetalCameraView: UIViewRepresentable {
         pinch.cancelsTouchesInView = false
         view.addGestureRecognizer(pinch)
 
+        // iOS 17.2+ 實體快門鍵 / 音量鍵 / iPhone 16+ 側邊相機控制鈕按下直接觸發拍攝
+        if #available(iOS 17.2, *) {
+            let coordinator = context.coordinator
+            let captureInteraction = AVCaptureEventInteraction { [weak coordinator] event in
+                if event.phase == .ended {
+                    Task { @MainActor in
+                        coordinator?.onHardwareCaptureTriggered?()
+                    }
+                }
+            }
+            captureInteraction.isEnabled = true
+            view.addInteraction(captureInteraction)
+            coordinator.hardwareInteractionRef = captureInteraction
+        }
+
         renderer.mtkView = view
         renderer.previewLayer = view.layer
         renderer.onPreviewLayerReady?()
@@ -215,6 +246,7 @@ struct MetalCameraView: UIViewRepresentable {
         context.coordinator.onPinchBegan = onPinchBegan
         context.coordinator.onPinchScaleChanged = onPinchScaleChanged
         context.coordinator.onPinchEnded = onPinchEnded
+        context.coordinator.onHardwareCaptureTriggered = onHardwareCaptureTriggered
     }
 
     @MainActor
@@ -222,15 +254,19 @@ struct MetalCameraView: UIViewRepresentable {
         var onPinchBegan: (() -> Void)?
         var onPinchScaleChanged: ((CGFloat) -> Void)?
         var onPinchEnded: (() -> Void)?
+        var onHardwareCaptureTriggered: (() -> Void)?
+        var hardwareInteractionRef: AnyObject?
 
         init(
             onPinchBegan: (() -> Void)?,
             onPinchScaleChanged: ((CGFloat) -> Void)?,
-            onPinchEnded: (() -> Void)?
+            onPinchEnded: (() -> Void)?,
+            onHardwareCaptureTriggered: (() -> Void)?
         ) {
             self.onPinchBegan = onPinchBegan
             self.onPinchScaleChanged = onPinchScaleChanged
             self.onPinchEnded = onPinchEnded
+            self.onHardwareCaptureTriggered = onHardwareCaptureTriggered
         }
 
         @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {

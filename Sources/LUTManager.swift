@@ -185,7 +185,9 @@ enum LUTManager {
         var handledBundleFiles = Set<String>()
         let officialBundledMeta: [(file: String, code: String, zh: String, en: String)] = [
             ("ETN", "ETN", "富士官方 ETERNA", "Fuji Official Eterna"),
-            ("EBB", "EBB", "富士官方 ETERNA 跳漂", "Fuji Eterna Bleach")
+            ("XME", "XME", "富士 X-M5 ETERNA", "Fuji X-M5 Eterna"),
+            ("EBB", "EBB", "富士官方 ETERNA 跳漂", "Fuji Eterna Bleach"),
+            ("WDR", "WDR", "富士官方 WDR 寬動態", "Fuji Official WDR")
         ]
         for entry in officialBundledMeta {
             if let url = Bundle.main.url(forResource: entry.file, withExtension: "cube"),

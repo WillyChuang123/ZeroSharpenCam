@@ -13,7 +13,7 @@ struct TutorialGuideView: View {
             VStack(spacing: 0) {
                 Picker("", selection: $selectedSection) {
                     Text(settings.tr("手勢與功能教學", "Controls & RAW Guide")).tag(0)
-                    Text(settings.tr("捷徑與秒開設置", "Shortcuts & Quick Launch")).tag(1)
+                    Text(settings.tr("實體鍵與捷徑秒開", "Hardware Button & Shortcuts")).tag(1)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -53,66 +53,81 @@ struct TutorialGuideView: View {
                 title: settings.tr("1. 如何確認拍到純 Bayer RAW？", "1. Verify Pure Bayer RAW Capture"),
                 bullets: [
                     settings.tr(
-                        "點選上方毛玻璃列的格式按鈕切換「JPG / DNG / R+J」。當選為 DNG 或 R+J 時，快門外圈會變為琥珀金色，存進 iOS 原生相簿後左上角會直接顯示「RAW」標章。",
-                        "Tap the format button to cycle JPG / DNG / R+J. In DNG or R+J mode, the shutter ring turns gold and iOS Photos displays an official RAW badge."
+                        "點選下方快捷毛玻璃列的格式按鈕切換「JPG / DNG / R+J」。當選為 DNG 或 R+J 時，快門外圈會變為琥珀金色，存進 iOS 原生相簿後左上角會直接顯示「RAW」標章。",
+                        "Tap the format button in the lower control bar to cycle JPG / DNG / R+J. In DNG or R+J mode, the shutter ring turns gold and iOS Photos displays an official RAW badge."
                     ),
                     settings.tr(
-                        "即使選用「JPG」，底層依然是先擷取 12MP 純 Bayer RAW 並將銳化與亮度降噪設為 0.0 後顯影直出。拍完可點左下角縮圖檢視 RGGB 感光元件驗證代碼。",
+                        "即使選用「JPG」，底層依然是先擷取 12MP 純 Bayer RAW 並將銳化與亮度降噪設為 0.0 後顯影直出。拍完可點左下角相片集檢視 RGGB 感光元件驗證代碼。",
                         "Even in JPG mode, the engine captures 12MP pure Bayer RAW first, sets sharpening & luminance NR to 0.0, and develops in Display P3."
                     )
                 ]
             )
 
             GuideCard(
+                icon: "viewfinder",
+                title: settings.tr("2. 單手焦段滑選、框線裁切、直方圖與水平儀", "2. Thumb-Zone Focal Scrub, Framelines, Histogram & Level"),
+                bullets: [
+                    settings.tr(
+                        "快捷膠囊已下移至大拇指舒適區：「單點焦段鈕」依序切換，「長按焦段鈕並左右滑動」可一次展開 13 / 24 / 26 / 28 / 35 / 50mm 與望遠端快速滑選；切換實體鏡頭時自動以磨砂模糊柔順過渡。",
+                        "Single-tap the focal button to cycle, or press-and-hold + slide horizontally to scrub across 13 / 24 / 26 / 28 / 35 / 50mm & Telephoto presets with frosted lens-switch transitions."
+                    ),
+                    settings.tr(
+                        "新增獨立「EV 按鈕」（單點歸零 0.0、長按上下/左右滑動微調補償）。於「設定 → 觀景窗」可自由開關「即時亮度直方圖」、「電子水平儀」與旁軸相機風格的「同畫面焦段裁切框線」。橫拍時介面圖示會自動跟隨旋轉。",
+                        "Dedicated EV button supports tap-to-reset and hold-to-scrub. Toggle Live Histogram, Horizon Spirit Level, and Leica/GR-style in-frame Focal Crop Framelines in Settings."
+                    )
+                ]
+            )
+
+            GuideCard(
                 icon: "camera.filters",
-                title: settings.tr("2. 無限循環 LUT 轉盤與 5 組自訂風格", "2. Infinite LUT Dial & 5 Custom Styles"),
+                title: settings.tr("3. 富士 / 理光 LUT 轉盤與 5 組自訂風格", "3. Fujifilm / Ricoh LUT Dial & 5 Custom Styles"),
                 bullets: [
                     settings.tr(
-                        "點選右下角「LUT」展開無限循環轉盤，左右滑動切換濾鏡；選定後「長按轉盤或右下角 LUT 鈕並上下滑動」即可微調 0%–100% 強度。",
-                        "Tap bottom-right 'LUT' to open the infinite dial and swipe left/right to switch; hold and drag up/down to scrub 0%–100% strength."
+                        "內建官方校準富士（ETN / XME / EBB / WDR / FCC / FCN / AST / VEL / ACR）與理光 GR（RGP / RGN / RGB）濾鏡；點右下角「LUT」左右滑動選取，長按上下滑動微調 0%–100% 強度。",
+                        "Includes calibrated Fujifilm (ETN / XME / EBB / WDR / FCC / FCN / AST / VEL / ACR) & Ricoh GR simulations. Swipe to switch; hold and drag vertically for 0%–100% intensity."
                     ),
                     settings.tr(
-                        "點選轉盤最左側「+」挑選喜歡的參考照片即可提取專屬 3D LUT（排於原圖左方，上限 5 組）；選中自訂風格可隨時點選「刪除」，滿 5 組時繼續新增會自動覆蓋最早建立的一組。",
-                        "Tap '+' on the left to extract a custom 3D LUT from any reference photo (up to 5 slots left of OFF). Tap 'Del' to remove anytime, or overwrite the oldest slot when full."
+                        "點選轉盤最左側「+」挑選參考照片即可提取專屬 3D LUT（上限 5 組，可手動刪除或滿額自動覆蓋最舊一組）。",
+                        "Tap '+' on the left to extract a custom 3D LUT from any reference photo (up to 5 slots with manual delete & FIFO auto-overwrite)."
                     )
                 ]
             )
 
             GuideCard(
-                icon: "slider.vertical.3",
-                title: settings.tr("3. 快門 / ISO / 白平衡 / 對焦手勢", "3. Pro Optical Controls Gesture"),
+                icon: "slider.horizontal.below.rectangle",
+                title: settings.tr("4. 零重複空間相簿、左右滑動比對與專業暗房", "4. Zero-Copy Gallery, Swipe Compare & Pro Darkroom"),
                 bullets: [
                     settings.tr(
-                        "長按下方「快門 / ISO / 白平衡 / 對焦」任一格 0.2 秒後上下滑動，即可直接微調數值，不會彈出佔畫面的滑桿列。",
-                        "Press-and-hold Shutter, ISO, WB, or Focus for 0.2s and drag vertically to scrub smoothly without popping up extra bars."
+                        "相片集直接連結 iOS 系統相簿 PHAsset 索引，重開 App 永久保留拍攝紀錄且「零重複佔用手機容量」；支援「全部 / RAW / JPG / 匯入」快速篩選、批次多選分享與刪除，放大檢視時可左右滑動快速比對上下張。",
+                        "Gallery links directly to iOS Photos via PHAsset IDs — persisting across app restarts with zero duplicate storage. Includes ALL/RAW/JPG/Imported filters, multi-select, and left/right swipe comparison."
                     ),
                     settings.tr(
-                        "「單點一下」該參數格，即可瞬間恢復為 AUTO 自動模式。",
-                        "Single-tap any manual parameter cell to immediately reset it back to AUTO."
-                    )
-                ]
-            )
-
-            GuideCard(
-                icon: "hand.tap.fill",
-                title: settings.tr("4. 等效焦距縮放、相片放大分享與暗房", "4. Focal Zoom (mm), Lightbox Share & Darkroom"),
-                bullets: [
-                    settings.tr(
-                        "畫面支援雙指無段縮放與「26 / 28 / 35 / 50mm」經典等效焦距快速切換；點選畫面對焦、上下滑動調 EV 補償，長按 0.5 秒鎖定 AE/AF。",
-                        "Pinch viewfinder or tap 26 / 28 / 35 / 50mm presets to zoom in 35mm equivalent focal length. Tap to focus, drag vertically for EV."
-                    ),
-                    settings.tr(
-                        "左下角進入「相片集」點擊照片可直接雙指／雙擊放大檢視細節、呼叫 iOS 原生分享面板，或進入暗房編輯（編輯成品會同步存入 App 相片集與系統相簿）。",
-                        "Tap any photo in Gallery for full-screen pinch-to-zoom, native iOS Share Sheet, or Darkroom editing (saved to both App Gallery & iOS Photos)."
+                        "內建專業暗房全面升級：支援「RGB / R / G / B 色彩曲線」、「8 色相 HSL 混色器」、「銀鹽顆粒預設集（細緻 100 / 經典 400 / 粗獷 1600）」以及無黑邊「垂直 / 水平立體梯形校正」。",
+                        "Pro Darkroom features interactive RGB/R/G/B Tone Curves, 8-Color HSL Mixer, Film Grain Presets (100/400/1600), and borderless 3D Vertical/Horizontal Keystone correction."
                     )
                 ]
             )
         }
     }
 
-    // MARK: - 分頁 2：iPhone 動作按鈕 / 鎖定畫面 / 背面輕點捷徑設置指南
+    // MARK: - 分頁 2：iPhone 相機控制滑動變焦 / 動作按鈕 / 鎖定畫面捷徑指南
     private var shortcutSetupCards: some View {
         VStack(spacing: 14) {
+            GuideCard(
+                icon: "camera.aperture",
+                title: settings.tr("實體「相機控制鍵」滑動調焦距與快門 (iPhone 16 / 17+)", "Physical Camera Control Sliding Zoom & Shutter (iPhone 16+)"),
+                bullets: [
+                    settings.tr(
+                        "ZeroSharpenCam 已原生整合 iOS 18+ 硬體「相機控制鍵 (Camera Control)」電容觸控滑軌：拍攝時輕按側邊相機鍵即可喚出「焦距 (mm)」與「曝光補償 (EV)」硬體滑桿，像原生相機一樣手指左右滑動無段變焦、全按直接觸發純 Bayer RAW 快門！",
+                        "Natively integrates iOS 18+ hardware Camera Control capacitive sliders: lightly press and slide your finger on the side Camera Control button to smoothly zoom 35mm focal length or EV, and full-press to capture Pure Bayer RAW!"
+                    ),
+                    settings.tr(
+                        "在 iOS 17.2+ 機型上，按壓音量鍵或側邊快門鍵亦會透過硬體事件直連快門，不會誤觸系統音量條。",
+                        "On iOS 17.2+, physical volume/shutter presses also trigger hardware capture directly without changing media volume."
+                    )
+                ]
+            )
+
             GuideCard(
                 icon: "bolt.circle.fill",
                 title: settings.tr("方式 A：iPhone 動作按鈕秒開 (15 Pro 以上)", "Option A: iPhone Action Button (15 Pro+)"),

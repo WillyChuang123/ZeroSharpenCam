@@ -22,11 +22,15 @@ struct ContentView: View {
     @State private var showSettingsSheet = false
     @State private var showGallerySheet = false
 
-    // 長按上下滑動微調狀態
+    // 長按上下／左右滑動微調狀態
     @State private var scrubbingManualParam: ManualParameter? = nil
     @State private var manualDragAnchor: Double? = nil
     @State private var isScrubbingLUTIntensity = false
     @State private var lutDragAnchor: Float? = nil
+    @State private var isLongPressScrubbingFocal = false
+    @State private var focalScrubAnchorIndex: Int = 0
+    @State private var isScrubbingEVButton = false
+    @State private var evButtonDragAnchor: Float? = nil
 
     // 無限循環漸層 LUT 捲軸狀態（以手勢起點索引錨點精準計算格數，徹底杜絕 120Hz 連續跳格）
     @State private var wheelDragOffsetX: CGFloat = 0
@@ -204,7 +208,9 @@ struct ContentView: View {
                 ))
             }
         }
-        .sheet(isPresented: $showSettingsSheet) {
+        .sheet(isPresented: $showSettingsSheet, onDismiss: {
+            syncSettingsToEngine()
+        }) {
             SettingsView(settings: settings, cam: cam)
         }
         .sheet(isPresented: $showGallerySheet) {
@@ -214,6 +220,8 @@ struct ContentView: View {
 
     private func syncSettingsToEngine() {
         cam.renderer.setDisplayMode(settings.displayMode)
+        cam.renderer.setFramelineMode(settings.showFocalFramelineInPlace)
+        cam.activeHistogramEnabled = settings.showLiveHistogram
         cam.activeJpegQuality = settings.jpegQuality.compressionValue
         cam.activeCaptureLocation = settings.embedLocationEXIF ? settings.latestLocation : nil
         cam.activeLocationText = settings.liveLocationText.isEmpty ? nil : settings.liveLocationText
@@ -238,13 +246,15 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 底層固定觀景窗
+    // MARK: - 底層固定觀景窗（畫面上移構圖區，避開下方單手拇指操作甲板）
     private var fixedViewfinderLayer: some View {
         GeometryReader { geo in
             let activeRatio: CGFloat = (cam.captureMode == .video)
                 ? (9.0 / 16.0)
                 : cam.aspectRatio.portraitWidthToHeight
-            let cropFrame = calculateActiveCropRect(in: geo.size, portraitRatio: activeRatio)
+            let vfOffsetY: CGFloat = (settings.displayMode == .cropFit && cam.captureMode == .photo) ? -44.0 : 0.0
+            let rawCrop = calculateActiveCropRect(in: geo.size, portraitRatio: activeRatio)
+            let cropFrame = rawCrop.offsetBy(dx: 0, dy: vfOffsetY)
 
             ZStack {
                 MetalCameraView(
@@ -278,9 +288,17 @@ struct ContentView: View {
                                 isAdjustingFocalZoom = false
                             }
                         }
+                    },
+                    onHardwareCaptureTriggered: {
+                        fireImpactHaptic()
+                        syncSettingsToEngine()
+                        cam.triggerPrimaryAction(lang: settings.language)
                     }
                 )
                     .frame(width: geo.size.width, height: geo.size.height)
+                    .blur(radius: cam.isTransitioningLens ? 16 : 0)
+                    .overlay(Color.black.opacity(cam.isTransitioningLens ? 0.14 : 0))
+                    .offset(y: vfOffsetY)
                     .contentShape(Rectangle())
                     .onTapGesture { location in
                         guard pinchBaseFocalMM == nil else { return }
@@ -294,7 +312,7 @@ struct ContentView: View {
                     }
                     .onLongPressGesture(minimumDuration: 0.5) {
                         guard pinchBaseFocalMM == nil else { return }
-                        let pt = focusPoint ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                        let pt = focusPoint ?? CGPoint(x: cropFrame.midX, y: cropFrame.midY)
                         fireImpactHaptic()
                         handleTapToFocus(at: pt, in: cropFrame, lock: true)
                     }
@@ -307,7 +325,7 @@ struct ContentView: View {
                                     isDraggingViewfinderEV = true
                                     showFocusBox = true
                                     if focusPoint == nil {
-                                        focusPoint = CGPoint(x: geo.size.width / 2, y: geo.size.height * 0.45)
+                                        focusPoint = CGPoint(x: cropFrame.midX, y: cropFrame.midY)
                                     }
                                 }
                                 let delta = -Float(value.translation.height) / 140.0
@@ -322,6 +340,7 @@ struct ContentView: View {
                             }
                     )
 
+                // 外框、九宮格、電子水平儀與「同畫面旁軸焦段裁切框線 (Frameline)」
                 ZStack {
                     Rectangle()
                         .strokeBorder(
@@ -333,6 +352,20 @@ struct ContentView: View {
                         GridOverlayShape()
                             .stroke(Color.white.opacity(0.18), lineWidth: 0.6)
                     }
+
+                    if settings.showFocalFramelineInPlace && cam.captureMode == .photo && cam.currentCropZoomFactor > 1.015 {
+                        RangefinderFramelineOverlay(
+                            zoomFactor: cam.currentCropZoomFactor,
+                            focalLabel: cam.formattedFocalMM
+                        )
+                    }
+
+                    if settings.showHorizonLevel {
+                        ElectronicHorizonLevelView(
+                            tiltDegrees: cam.horizonTiltDegrees,
+                            isLevel: cam.isHorizonLevel
+                        )
+                    }
                 }
                 .frame(width: cropFrame.width, height: cropFrame.height)
                 .position(x: cropFrame.midX, y: cropFrame.midY)
@@ -340,14 +373,15 @@ struct ContentView: View {
 
                 if showFocusBox, let pt = focusPoint {
                     FocusSunReticle(evBias: cam.evBias, isLocked: cam.isAEAFLocked)
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .position(
                             x: min(max(55, pt.x), geo.size.width - 65),
-                            y: min(max(95, pt.y), geo.size.height - 150)
+                            y: min(max(85, pt.y), geo.size.height - 190)
                         )
                         .allowsHitTesting(false)
                 }
 
-                // 中央毛玻璃浮動數值 HUD
+                // 中央毛玻璃浮動數值 HUD（支援橫向自動旋轉）
                 if let hud = activeFloatingHUDContent {
                     VStack(spacing: 4) {
                         Text(hud.title)
@@ -365,6 +399,8 @@ struct ContentView: View {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
                     )
+                    .rotationEffect(.degrees(cam.uiRotationDegrees))
+                    .position(x: cropFrame.midX, y: cropFrame.midY)
                     .allowsHitTesting(false)
                 }
 
@@ -373,6 +409,8 @@ struct ContentView: View {
                         .font(.system(size: 86, weight: .heavy, design: .rounded))
                         .foregroundColor(.yellow)
                         .shadow(color: .black.opacity(0.65), radius: 12)
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
+                        .position(x: cropFrame.midX, y: cropFrame.midY)
                         .allowsHitTesting(false)
                 }
             }
@@ -380,10 +418,16 @@ struct ContentView: View {
     }
 
     private var activeFloatingHUDContent: (title: String, value: String)? {
-        if isAdjustingFocalZoom {
+        if isAdjustingFocalZoom || isLongPressScrubbingFocal {
             return (
                 settings.tr("等效焦距", "Focal Length"),
                 cam.formattedFocalMM
+            )
+        }
+        if isScrubbingEVButton || isDraggingViewfinderEV {
+            return (
+                settings.tr("曝光補償", "Exposure EV"),
+                String(format: "%+.1f EV", cam.evBias)
             )
         }
         if isScrubbingLUTIntensity, let lut = cam.selectedLUT {
@@ -398,29 +442,16 @@ struct ContentView: View {
                 formattedManualValue(for: param)
             )
         }
-        if isDraggingViewfinderEV {
-            return (
-                "EV",
-                String(format: "%+.1f", cam.evBias)
-            )
-        }
         return nil
     }
 
-    // MARK: - 頂層懸浮毛玻璃介面
+    // MARK: - 頂層懸浮毛玻璃介面（頂部僅留極簡規格列與即時直方圖；所有功能列下移至單手拇指操作區）
     private var floatingGlassOverlay: some View {
-        VStack(spacing: 9) {
-            // 1. 寬版精簡頂部規格列 (搭配 3 字母濾鏡代號固定寬度，乾淨俐落)
+        VStack(spacing: 7) {
+            // 1. 頂部極簡規格列 + 右上淨空／設定 + 左上迷你直方圖
             topMinimalTelemetryRow
                 .padding(.horizontal, 14)
-                .padding(.top, 6)
-
-            // 2. 上方毛玻璃快捷膠囊群
-            if !isControlsHidden {
-                integratedGlassControlCapsule
-                    .padding(.horizontal, 14)
-                    .transition(AnyTransition.opacity.combined(with: .move(edge: .top)))
-            }
+                .padding(.top, 4)
 
             if let toast = cam.toastMessage {
                 Text(toast)
@@ -435,6 +466,13 @@ struct ContentView: View {
 
             Spacer(minLength: 0)
 
+            // 2. 長按焦段鈕時彈出的全焦段快速滑選膠囊
+            if isLongPressScrubbingFocal && !isControlsHidden {
+                focalLongPressScrubRibbon
+                    .padding(.horizontal, 14)
+                    .transition(AnyTransition.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading)))
+            }
+
             // 3. 最左邊新增自訂風格按鈕 + 無限循環漸層切換 LUT 捲軸
             if showFilterMenu && !isControlsHidden && !cam.isPureDNGNoFilterLocked {
                 infiniteGradientLUTDialCard
@@ -442,22 +480,29 @@ struct ContentView: View {
                     .transition(AnyTransition.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
             }
 
-            // 4. 五大光學參數毛玻璃列
-            if !isControlsHidden {
+            // 4. 下移至拇指區的快捷功能列（焦段長按滑選 · EV 點擊+滑動 · 比例 · 格式 · 閃光燈 · 倒數）
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen {
+                integratedGlassControlCapsule
+                    .padding(.horizontal, 14)
+                    .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            // 5. 五大光學參數毛玻璃列
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen {
                 proOpticalGlassStrip
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // 5. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
-            if !isControlsHidden && !cam.isRecordingVideo {
+            // 6. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
+            if !isControlsHidden && !cam.isRecordingVideo && !cam.isSystemCameraControlFullscreen {
                 modeAndFlipCameraRow
             }
 
-            // 6. 主快門列 (左下：相片集入口 · 中央：快門 · 右下：LUT 圓鈕)
+            // 7. 主快門列 (左下：相片集入口 · 中央：快門 · 右下：LUT 圓鈕)
             shutterRow
                 .padding(.horizontal, 24)
-                .padding(.bottom, 14)
+                .padding(.bottom, 10)
         }
     }
 
@@ -542,6 +587,7 @@ struct ContentView: View {
                     Image(systemName: isControlsHidden ? "eye.slash" : "eye")
                         .symbolRenderingMode(.monochrome)
                         .font(.system(size: 13, weight: .medium))
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .frame(width: 34, height: 34)
                         .background(.ultraThinMaterial)
                         .foregroundColor(isControlsHidden ? .yellow : .white)
@@ -559,6 +605,7 @@ struct ContentView: View {
                         Image(systemName: "gearshape")
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 14, weight: .medium))
+                            .rotationEffect(.degrees(cam.uiRotationDegrees))
                             .frame(width: 34, height: 34)
                             .background(.ultraThinMaterial)
                             .foregroundColor(.white)
@@ -570,20 +617,30 @@ struct ContentView: View {
                 }
             }
 
-            if settings.showLiveLocation && !settings.liveLocationText.isEmpty && !isControlsHidden {
-                HStack(spacing: 4) {
-                    Image(systemName: "location")
-                        .symbolRenderingMode(.monochrome)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundColor(.yellow)
-                    Text(settings.liveLocationText)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.85))
+            HStack(spacing: 8) {
+                if settings.showLiveHistogram && !isControlsHidden {
+                    LiveHistogramBadge(
+                        bins: cam.histogramBins,
+                        hasClipping: cam.hasHighlightClipping
+                    )
+                    .rotationEffect(.degrees(cam.uiRotationDegrees))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(.ultraThinMaterial)
-                .clipShape(Capsule())
+
+                if settings.showLiveLocation && !settings.liveLocationText.isEmpty && !isControlsHidden {
+                    HStack(spacing: 4) {
+                        Image(systemName: "location")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(.yellow)
+                        Text(settings.liveLocationText)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                }
             }
         }
     }
@@ -595,17 +652,36 @@ struct ContentView: View {
         return "\(cam.shortSensorSpec) · \(cam.formattedFocalMM)"
     }
 
-    // MARK: - 2. 上方毛玻璃快捷膠囊
-    private var integratedGlassControlCapsule: some View {
-        HStack(spacing: 6) {
-            GlassCapsuleItem(
-                icon: nil,
-                label: cam.formattedFocalMM,
-                isHighlighted: abs(cam.currentEquivalentMM - cam.currentLens.baseEquivalentMM) > 0.6 || cam.isUsingFrontCamera
-            ) {
-                fireTickHaptic()
-                cam.cycleNextFocalPreset()
+    // MARK: - 2. 下移至拇指區的快捷功能膠囊（焦段單點切換+長按展開全焦段滑選 · EV 單點歸零+長按滑動）
+    private var focalLongPressScrubRibbon: some View {
+        let presets = cam.quickFocalPresetsMM
+        let currentRounded = Int(cam.currentEquivalentMM.rounded())
+        return HStack(spacing: 5) {
+            ForEach(presets, id: \.self) { mm in
+                let sel = abs(currentRounded - mm) <= 1
+                Text("\(mm)mm")
+                    .font(.system(size: 11, weight: sel ? .heavy : .semibold, design: .monospaced))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(sel ? Color.yellow : Color.white.opacity(0.08))
+                    .foregroundColor(sel ? .black : .white.opacity(0.85))
+                    .clipShape(Capsule())
             }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.yellow.opacity(0.45), lineWidth: 0.8))
+    }
+
+    private var integratedGlassControlCapsule: some View {
+        HStack(spacing: 4) {
+            // 1. 等效焦距鈕：單點循環切換；長按叫出所有焦段並左右滑動快速切換！
+            focalInteractiveCapsuleButton
+
+            // 2. 曝光補償 EV 鈕：單點歸零 0.0；長按上下或左右滑動微調 -2.0 ~ +2.0 EV！
+            evInteractiveCapsuleButton
 
             if cam.captureMode == .photo {
                 GlassCapsuleItem(
@@ -700,14 +776,135 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
         .overlay(
             Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.6)
         )
         .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+    }
+
+    private var focalInteractiveCapsuleButton: some View {
+        let isHighlighted = isLongPressScrubbingFocal
+            || abs(cam.currentEquivalentMM - cam.currentLens.baseEquivalentMM) > 0.6
+            || cam.isUsingFrontCamera
+        return Text(cam.formattedFocalMM)
+            .font(.system(size: 11, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                isLongPressScrubbingFocal
+                    ? Color.yellow
+                    : (isHighlighted ? Color.yellow.opacity(0.24) : Color.clear)
+            )
+            .foregroundColor(isLongPressScrubbingFocal ? .black : (isHighlighted ? .yellow : .white))
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+            .onTapGesture {
+                fireTickHaptic()
+                cam.cycleNextFocalPreset()
+            }
+            .gesture(
+                LongPressGesture(minimumDuration: 0.18)
+                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                    .onChanged { state in
+                        let presets = cam.quickFocalPresetsMM
+                        guard !presets.isEmpty else { return }
+                        switch state {
+                        case .second(true, nil):
+                            if !isLongPressScrubbingFocal {
+                                let curr = Int(cam.currentEquivalentMM.rounded())
+                                focalScrubAnchorIndex = presets.enumerated().min(by: {
+                                    abs($0.element - curr) < abs($1.element - curr)
+                                })?.offset ?? 0
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    isLongPressScrubbingFocal = true
+                                }
+                                fireImpactHaptic()
+                            }
+                        case .second(true, let drag?):
+                            if !isLongPressScrubbingFocal {
+                                let curr = Int(cam.currentEquivalentMM.rounded())
+                                focalScrubAnchorIndex = presets.enumerated().min(by: {
+                                    abs($0.element - curr) < abs($1.element - curr)
+                                })?.offset ?? 0
+                                isLongPressScrubbingFocal = true
+                            }
+                            let stepDelta = Int((drag.translation.width / 34.0).rounded())
+                            let nextIdx = max(0, min(presets.count - 1, focalScrubAnchorIndex + stepDelta))
+                            let targetMM = presets[nextIdx]
+                            if Int(cam.currentEquivalentMM.rounded()) != targetMM {
+                                cam.setEquivalentFocalLength(CGFloat(targetMM))
+                                fireTickHaptic()
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    .onEnded { _ in
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isLongPressScrubbingFocal = false
+                        }
+                    }
+            )
+    }
+
+    private var evInteractiveCapsuleButton: some View {
+        let hasBias = abs(cam.evBias) > 0.04
+        return HStack(spacing: 2) {
+            Image(systemName: "plusminus")
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 9, weight: .bold))
+            Text(String(format: "%+.1f", cam.evBias))
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            isScrubbingEVButton
+                ? Color.yellow
+                : (hasBias ? Color.yellow.opacity(0.24) : Color.clear)
+        )
+        .foregroundColor(isScrubbingEVButton ? .black : (hasBias ? .yellow : .white))
+        .clipShape(Capsule())
+        .contentShape(Capsule())
+        .onTapGesture {
+            fireTickHaptic()
+            cam.setExposureBias(0.0)
+            cam.showToast("EV 0.0")
+        }
+        .gesture(
+            LongPressGesture(minimumDuration: 0.18)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                .onChanged { state in
+                    switch state {
+                    case .second(true, nil):
+                        if !isScrubbingEVButton {
+                            isScrubbingEVButton = true
+                            evButtonDragAnchor = cam.evBias
+                            fireImpactHaptic()
+                        }
+                    case .second(true, let drag?):
+                        if !isScrubbingEVButton {
+                            isScrubbingEVButton = true
+                            evButtonDragAnchor = cam.evBias
+                        }
+                        // 支援上下或左右滑動直覺調整 EV 曝光補償
+                        let dominantDelta = abs(drag.translation.width) > abs(drag.translation.height)
+                            ? Float(drag.translation.width / 95.0)
+                            : Float(-drag.translation.height / 110.0)
+                        cam.setExposureBias((evButtonDragAnchor ?? 0.0) + dominantDelta)
+                    default:
+                        break
+                    }
+                }
+                .onEnded { _ in
+                    isScrubbingEVButton = false
+                    evButtonDragAnchor = nil
+                }
+        )
     }
 
     // MARK: - 3. 最左邊新增自訂風格按鈕 + 無限循環漸層切換 LUT 捲軸
@@ -1207,6 +1404,7 @@ struct ContentView: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 13, weight: .semibold))
+                    .rotationEffect(.degrees(cam.uiRotationDegrees))
                     .frame(width: 32, height: 32)
                     .background(.ultraThinMaterial)
                     .foregroundColor(cam.isUsingFrontCamera ? .yellow : .white)
@@ -1264,6 +1462,7 @@ struct ContentView: View {
             }
             .disabled(cam.isRecordingVideo)
             .opacity(cam.isRecordingVideo ? 0.35 : 1.0)
+            .rotationEffect(.degrees(cam.uiRotationDegrees))
             .frame(width: 72, alignment: .leading)
 
             Spacer()
@@ -1306,6 +1505,7 @@ struct ContentView: View {
 
             // 右下角：LUT 按鈕
             bottomRightLUTButton
+                .rotationEffect(.degrees(cam.uiRotationDegrees))
                 .frame(width: 72, alignment: .trailing)
         }
     }
@@ -1420,8 +1620,19 @@ struct ContentView: View {
 
     private func handleTapToFocus(at location: CGPoint, in cropFrame: CGRect, lock: Bool = false) {
         guard cropFrame.width > 0, cropFrame.height > 0 else { return }
-        let normX = (location.x - cropFrame.minX) / cropFrame.width
-        let normY = (location.y - cropFrame.minY) / cropFrame.height
+        let rawNormX = (location.x - cropFrame.minX) / cropFrame.width
+        let rawNormY = (location.y - cropFrame.minY) / cropFrame.height
+        // 若開啟「同畫面焦段框線 (旁軸模式)」，螢幕本身就是 1.0x 原生廣角視野，因此將點擊位置換算至焦段裁切框座標後再交由引擎處理
+        let normX: CGFloat
+        let normY: CGFloat
+        if settings.showFocalFramelineInPlace {
+            let z = cam.currentCropZoomFactor
+            normX = 0.5 + (rawNormX - 0.5) * z
+            normY = 0.5 + (rawNormY - 0.5) * z
+        } else {
+            normX = rawNormX
+            normY = rawNormY
+        }
         cam.focus(at: CGPoint(x: normX, y: normY), lockAEAF: lock)
 
         focusPoint = location
@@ -1534,5 +1745,133 @@ private struct GridOverlayShape: Shape {
             p.addLine(to: CGPoint(x: w, y: y))
         }
         return p
+    }
+}
+
+// MARK: - 即時亮度直方圖迷你膠囊
+private struct LiveHistogramBadge: View {
+    let bins: [Float]
+    let hasClipping: Bool
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Canvas { ctx, size in
+                guard bins.count > 1 else { return }
+                let stepX = size.width / CGFloat(bins.count - 1)
+                var fillPath = Path()
+                fillPath.move(to: CGPoint(x: 0, y: size.height))
+                for (i, val) in bins.enumerated() {
+                    let x = CGFloat(i) * stepX
+                    let y = size.height * (1.0 - CGFloat(max(0.02, min(1.0, val))))
+                    fillPath.addLine(to: CGPoint(x: x, y: y))
+                }
+                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
+                fillPath.closeSubpath()
+
+                ctx.fill(
+                    fillPath,
+                    with: .linearGradient(
+                        Gradient(colors: [Color.white.opacity(0.62), Color.white.opacity(0.14)]),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: 0, y: size.height)
+                    )
+                )
+
+                var strokePath = Path()
+                for (i, val) in bins.enumerated() {
+                    let x = CGFloat(i) * stepX
+                    let y = size.height * (1.0 - CGFloat(max(0.02, min(1.0, val))))
+                    if i == 0 { strokePath.move(to: CGPoint(x: x, y: y)) }
+                    else { strokePath.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.stroke(strokePath, with: .color(.white.opacity(0.88)), lineWidth: 1.0)
+            }
+            .frame(width: 72, height: 24)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(.ultraThinMaterial)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(hasClipping ? Color.red.opacity(0.7) : Color.white.opacity(0.18), lineWidth: 0.6)
+            )
+
+            if hasClipping {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 5, height: 5)
+                    .padding(4)
+            }
+        }
+    }
+}
+
+// MARK: - 電子水平儀 (對準 ±0.85° 自動轉為琥珀綠高亮)
+private struct ElectronicHorizonLevelView: View {
+    let tiltDegrees: Double
+    let isLevel: Bool
+
+    var body: some View {
+        let lineColor: Color = isLevel ? .green : .white.opacity(0.55)
+        return ZStack {
+            HStack(spacing: 84) {
+                Rectangle()
+                    .fill(lineColor)
+                    .frame(width: 14, height: isLevel ? 1.6 : 1.0)
+                Rectangle()
+                    .fill(lineColor)
+                    .frame(width: 14, height: isLevel ? 1.6 : 1.0)
+            }
+
+            Rectangle()
+                .fill(isLevel ? Color.green : Color.yellow.opacity(0.85))
+                .frame(width: 56, height: isLevel ? 1.8 : 1.1)
+                .rotationEffect(.degrees(-tiltDegrees))
+        }
+        .opacity(isLevel ? 0.88 : 0.75)
+    }
+}
+
+// MARK: - 旁軸相機式「同畫面焦段裁切框線」覆蓋層 (Leica / Ricoh Framelines)
+private struct RangefinderFramelineOverlay: View {
+    let zoomFactor: CGFloat
+    let focalLabel: String
+
+    var body: some View {
+        GeometryReader { geo in
+            let safeZ = max(1.01, zoomFactor)
+            let innerW = geo.size.width / safeZ
+            let innerH = geo.size.height / safeZ
+            let innerRect = CGRect(
+                x: (geo.size.width - innerW) * 0.5,
+                y: (geo.size.height - innerH) * 0.5,
+                width: innerW,
+                height: innerH
+            )
+
+            ZStack(alignment: .topLeading) {
+                // 框外半透明遮罩，保留框外環境視野以利街拍預判構圖
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: geo.size))
+                    path.addRect(innerRect)
+                }
+                .fill(Color.black.opacity(0.38), style: FillStyle(eoFill: true))
+
+                // 精準金色旁軸裁切框
+                Rectangle()
+                    .stroke(Color.yellow.opacity(0.88), lineWidth: 1.2)
+                    .frame(width: innerW, height: innerH)
+                    .position(x: innerRect.midX, y: innerRect.midY)
+
+                Text(focalLabel)
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.yellow)
+                    .foregroundColor(.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    .position(x: innerRect.minX + 22, y: max(12, innerRect.minY - 9))
+            }
+        }
     }
 }

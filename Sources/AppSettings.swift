@@ -140,6 +140,15 @@ final class AppSettingsStore: NSObject, ObservableObject {
     @AppStorage("showGridLines") var showGridLines: Bool = true {
         didSet { objectWillChange.send() }
     }
+    @AppStorage("showLiveHistogram") var showLiveHistogram: Bool = true {
+        didSet { objectWillChange.send() }
+    }
+    @AppStorage("showHorizonLevel") var showHorizonLevel: Bool = true {
+        didSet { objectWillChange.send() }
+    }
+    @AppStorage("showFocalFramelineInPlace") var showFocalFramelineInPlace: Bool = false {
+        didSet { objectWillChange.send() }
+    }
     @AppStorage("hapticsEnabled") var hapticsEnabled: Bool = true {
         didSet { objectWillChange.send() }
     }

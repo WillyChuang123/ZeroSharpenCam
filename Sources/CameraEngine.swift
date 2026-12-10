@@ -2,11 +2,26 @@ import SwiftUI
 import AVFoundation
 import CoreImage
 import CoreLocation
+import CoreMotion
 import ImageIO
 import Metal
 import Photos
 import UniformTypeIdentifiers
 import UIKit
+
+struct PersistedGalleryIndexEntry: Codable, Sendable {
+    let localIdentifier: String
+    let isVideo: Bool
+    let formatLabel: String
+    let bayerBadge: String
+    let lutName: String
+    let resolutionText: String
+    let focalLengthText: String?
+    let locationText: String?
+    let timestamp: Date
+    let isImportedFromAlbum: Bool
+    let isTrueRaw: Bool
+}
 
 struct DetectedPhotoFormatInfo: Sendable {
     let isTrueRaw: Bool
@@ -157,8 +172,9 @@ struct CameraLensOption: Identifiable, Equatable, Sendable {
 
 struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
     let id = UUID()
-    let previewImage: UIImage
-    let rawImageData: Data?
+    var previewImage: UIImage
+    var rawImageData: Data?
+    var assetLocalIdentifier: String?
     let isVideo: Bool
     let formatLabel: String
     let bayerBadge: String
@@ -173,6 +189,7 @@ struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
     init(
         previewImage: UIImage,
         rawImageData: Data?,
+        assetLocalIdentifier: String? = nil,
         isVideo: Bool,
         formatLabel: String,
         bayerBadge: String,
@@ -186,6 +203,7 @@ struct CapturedPhotoSummary: Identifiable, @unchecked Sendable {
     ) {
         self.previewImage = previewImage
         self.rawImageData = rawImageData
+        self.assetLocalIdentifier = assetLocalIdentifier
         self.isVideo = isVideo
         self.formatLabel = formatLabel
         self.bayerBadge = bayerBadge
@@ -235,6 +253,15 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var shortSensorSpec = "RAW 12MP"
     @Published var supportsPureBayerRaw = true
     @Published var isSimulatorMode = false
+    @Published var isTransitioningLens = false
+
+    // MARK: - 即時亮度直方圖、電子水平儀與橫向 UI 自動旋轉
+    @Published var histogramBins: [Float] = Array(repeating: 0.06, count: 32)
+    @Published var hasHighlightClipping: Bool = false
+    @Published var horizonTiltDegrees: Double = 0.0
+    @Published var isHorizonLevel: Bool = true
+    @Published var uiRotationDegrees: Double = 0.0
+    @Published var isSystemCameraControlFullscreen: Bool = false
 
     // MARK: - 拍攝設定
     @Published var saveFormat: PhotoSaveFormat = .jpeg
@@ -326,6 +353,7 @@ final class CameraEngine: NSObject, ObservableObject {
     var activeRecordAudio: Bool = true
     var activeMirrorFrontPhoto: Bool = true
     var activePreserveLastSettings: Bool = true
+    nonisolated(unsafe) var activeHistogramEnabled: Bool = true
 
     // MARK: - 跨佇列硬體管線成員 (明確標註 nonisolated / nonisolated(unsafe) 以符合 Swift 6 嚴格並行檢查)
     nonisolated let renderer = MetalCameraRenderer()
@@ -352,7 +380,11 @@ final class CameraEngine: NSObject, ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
     private var recordingTimerTask: Task<Void, Never>?
+    private var lensBlurTimeoutTask: Task<Void, Never>?
     private var simulatorBaseImage: CIImage?
+    private let motionManager = CMMotionManager()
+    private var hasHydratedGalleryOnce = false
+    private static let galleryIndexDefaultsKey = "zsc_gallery_index_v1"
 
     private nonisolated let previewLUTLock = NSLock()
     nonisolated(unsafe) private var activePreviewLUTSpec: PreviewLUTSpec? = nil
@@ -362,6 +394,13 @@ final class CameraEngine: NSObject, ObservableObject {
     nonisolated(unsafe) private var backTeleBaseMM: CGFloat = 77.0
     nonisolated(unsafe) private var frontLensBaseMM: CGFloat = 24.0
     nonisolated(unsafe) private var isLensSwitchInFlight: Bool = false
+    nonisolated(unsafe) private var pendingTransitionDeviceType: AVCaptureDevice.DeviceType? = nil
+    nonisolated(unsafe) private var pendingTransitionPosition: AVCaptureDevice.Position? = nil
+    nonisolated(unsafe) private var arrivedTransitionFrames: Int = 0
+    nonisolated(unsafe) private var lastHistogramTimestamp: CFAbsoluteTime = 0
+    nonisolated(unsafe) private var hardwareFocalSliderStorage: AnyObject? = nil
+    nonisolated(unsafe) private var hardwareFocalSliderBounds: ClosedRange<Float> = 13.0...120.0
+    nonisolated(unsafe) private var hardwareEVSliderStorage: AnyObject? = nil
     nonisolated(unsafe) private var isRecordingOnVideoQueue = false
     nonisolated(unsafe) private var activeVideoWriter: LUTVideoWriter?
     nonisolated(unsafe) private var pendingVideoConfig: PendingVideoConfig?
@@ -388,6 +427,8 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         discoverHardwareLenses()
         checkPermissionsAndSetup()
+        startMotionAndHorizonTracking()
+        hydratePersistedGalleryFromPhotoKit()
     }
 
     func showToast(_ text: String, duration: Double = 1.6) {
@@ -779,6 +820,9 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func configureSession(with lens: CameraLensOption) {
         let mirrorPhoto = activeMirrorFrontPhoto
+        let minMM = Float(minEquivalentMM)
+        let maxMM = Float(maxEquivalentMM)
+        let initMM = Float(currentEquivalentMM)
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.session.beginConfiguration()
@@ -810,6 +854,47 @@ final class CameraEngine: NSObject, ObservableObject {
             self.videoOutput.setSampleBufferDelegate(self, queue: self.videoQueue)
             if self.session.canAddOutput(self.videoOutput) {
                 self.session.addOutput(self.videoOutput)
+            }
+
+            // iOS 18+ 支援 iPhone 16/17/18 側邊實體「相機控制鈕 (Camera Control)」手指滑動無段調焦距與曝光補償
+            if #available(iOS 18.0, *), self.session.supportsControls {
+                for ctrl in self.session.controls {
+                    self.session.removeControl(ctrl)
+                }
+                let safeMax = max(minMM + 1, maxMM)
+                let sliderBounds = minMM...safeMax
+                self.hardwareFocalSliderBounds = sliderBounds
+
+                let focalSlider = AVCaptureSlider("Focal mm", symbolName: "camera.aperture", in: sliderBounds)
+                focalSlider.setActionQueue(self.sessionQueue) { [weak self] newMM in
+                    Task { @MainActor [weak self] in
+                        self?.setEquivalentFocalLength(
+                            CGFloat(newMM),
+                            isInteractivePinch: false,
+                            persist: true,
+                            syncHardwareControl: false
+                        )
+                    }
+                }
+                focalSlider.value = min(safeMax, max(minMM, initMM))
+                if self.session.canAddControl(focalSlider) {
+                    self.session.addControl(focalSlider)
+                    self.hardwareFocalSliderStorage = focalSlider
+                }
+
+                let evSlider = AVCaptureSlider("EV", symbolName: "plusminus.circle", in: -2.0...2.0)
+                evSlider.setActionQueue(self.sessionQueue) { [weak self] newEV in
+                    Task { @MainActor [weak self] in
+                        self?.setExposureBias(newEV, syncHardwareControl: false)
+                    }
+                }
+                evSlider.value = 0.0
+                if self.session.canAddControl(evSlider) {
+                    self.session.addControl(evSlider)
+                    self.hardwareEVSliderStorage = evSlider
+                }
+
+                self.session.setControlsDelegate(self, queue: self.sessionQueue)
             }
 
             self.applyMirroringAndStabilization(
@@ -984,12 +1069,22 @@ final class CameraEngine: NSObject, ObservableObject {
     func setEquivalentFocalLength(
         _ targetMM: CGFloat,
         isInteractivePinch: Bool = false,
-        persist: Bool = true
+        persist: Bool = true,
+        syncHardwareControl: Bool = true
     ) {
         let clampedMM = max(minEquivalentMM, min(maxEquivalentMM, targetMM))
         currentEquivalentMM = clampedMM
         activeTargetEquivalentMM = clampedMM
         renderer.setTargetEquivalentMM(clampedMM)
+
+        if syncHardwareControl, #available(iOS 18.0, *) {
+            let val = Float(clampedMM)
+            sessionQueue.async { [weak self] in
+                guard let self, let slider = self.hardwareFocalSliderStorage as? AVCaptureSlider else { return }
+                let bounds = self.hardwareFocalSliderBounds
+                slider.value = min(bounds.upperBound, max(bounds.lowerBound, val))
+            }
+        }
 
         if !isUsingFrontCamera && !isRecordingVideo {
             if isInteractivePinch {
@@ -1078,12 +1173,37 @@ final class CameraEngine: NSObject, ObservableObject {
         resetExposureAndLocksStateOnly()
 
         if isSimulatorMode {
+            withAnimation(.easeOut(duration: 0.08)) { isTransitioningLens = true }
             currentAperture = lens.aperture
             supportsPureBayerRaw = (lens.position == .back)
             sensorFormatBadge = lens.position == .back ? "SIM RGGB 14-bit [rgg4] · 12MP" : "SIM FRONT YUV"
             shortSensorSpec = lens.position == .back ? "RGGB 12MP" : "YUV"
             renderSimulatorFrame()
+            lensBlurTimeoutTask?.cancel()
+            lensBlurTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                withAnimation(.easeOut(duration: 0.2)) { self?.isTransitioningLens = false }
+            }
             return
+        }
+
+        // 啟動實體鏡頭切換毛玻璃柔化過渡（待新鏡頭送出穩定幀後自動淡出）
+        withAnimation(.easeOut(duration: 0.09)) {
+            isTransitioningLens = true
+        }
+        videoQueue.async { [weak self] in
+            self?.pendingTransitionDeviceType = lens.deviceType
+            self?.pendingTransitionPosition = lens.position
+            self?.arrivedTransitionFrames = 0
+        }
+        lensBlurTimeoutTask?.cancel()
+        lensBlurTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 460_000_000)
+            if !Task.isCancelled {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    self?.isTransitioningLens = false
+                }
+            }
         }
 
         let isPhotoMode = (captureMode == .photo)
@@ -1188,9 +1308,16 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    func setExposureBias(_ bias: Float) {
+    func setExposureBias(_ bias: Float, syncHardwareControl: Bool = true) {
         let clamped = max(-2.0, min(2.0, bias))
         evBias = clamped
+        if syncHardwareControl, #available(iOS 18.0, *) {
+            sessionQueue.async { [weak self] in
+                if let slider = self?.hardwareEVSliderStorage as? AVCaptureSlider {
+                    slider.value = clamped
+                }
+            }
+        }
         if isSimulatorMode {
             renderSimulatorFrame()
             return
@@ -1523,20 +1650,264 @@ final class CameraEngine: NSObject, ObservableObject {
         showToast(lang == .zhHant ? "已移除 \(item.name)" : "Removed \(item.name)")
     }
 
-    func appendGalleryItem(_ summary: CapturedPhotoSummary) {
-        lastCapturedPhoto = summary
-        galleryItems.insert(summary, at: 0)
-        if galleryItems.count > 36 {
-            galleryItems.removeLast(galleryItems.count - 36)
+    // MARK: - 電子水平儀與橫向 UI 自動旋轉 (CoreMotion 免額外權限、100% 本機感測)
+    private func startMotionAndHorizonTracking() {
+        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 28.0
+        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            guard let g = motion?.gravity else { return }
+            let gx = g.x, gy = g.y, gz = g.z
+            Task { @MainActor [weak self] in
+                self?.processGravityVector(gx: gx, gy: gy, gz: gz)
+            }
         }
     }
 
-    func removeGalleryItem(_ summary: CapturedPhotoSummary) {
-        galleryItems.removeAll { $0.id == summary.id }
-        lastCapturedPhoto = galleryItems.first
+    private func processGravityVector(gx: Double, gy: Double, gz: Double) {
+        // 手機平放桌面時維持既有方向不亂跳
+        guard abs(gz) < 0.86 else { return }
+
+        // 1. 具遲滯防抖之橫向／直向 UI 旋轉角度判別 (0° 直立, 90° 橫向機頂朝左, -90° 橫向機頂朝右)
+        var targetUI: Double = uiRotationDegrees
+        if abs(gx) > abs(gy) + 0.16 {
+            targetUI = (gx < 0) ? 90.0 : -90.0
+        } else if abs(gy) > abs(gx) + 0.16 {
+            targetUI = 0.0
+        }
+        if targetUI != uiRotationDegrees {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                uiRotationDegrees = targetUI
+            }
+        }
+
+        // 2. 相對於當前拍攝水平線的傾斜角度 (-30° ~ +30°)
+        let rawAngleDeg = atan2(gx, -gy) * 180.0 / .pi
+        // 找出距離最近的 90° 基準軸 (-180, -90, 0, 90, 180)
+        let nearestCardinal = (rawAngleDeg / 90.0).rounded() * 90.0
+        let tilt = max(-30.0, min(30.0, rawAngleDeg - nearestCardinal))
+        horizonTiltDegrees = horizonTiltDegrees * 0.65 + tilt * 0.35
+        isHorizonLevel = abs(horizonTiltDegrees) <= 0.85
     }
 
-    func importLibraryPhotoToGallery(data: Data, lang: AppLanguage) {
+    // MARK: - 零重複空間 PhotoKit 相片集索引持久化（App 僅存 PHAsset localIdentifier，重開即可完整載入且 0MB 額外空間）
+    func appendGalleryItem(_ summary: CapturedPhotoSummary) {
+        if let localID = summary.assetLocalIdentifier, !localID.isEmpty {
+            galleryItems.removeAll { $0.assetLocalIdentifier == localID }
+        }
+        var stored = summary
+        // 若已有系統相簿 localIdentifier 且具備相簿讀取權限，釋放舊項目的記憶體原檔 Data 以節省 RAM（需要分享或編輯時即時從系統相簿串流讀取！）
+        lastCapturedPhoto = stored
+        galleryItems.insert(stored, at: 0)
+        if galleryItems.count > 120 {
+            galleryItems.removeLast(galleryItems.count - 120)
+        }
+
+        let canReadLibrary = {
+            let st = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            return st == .authorized || st == .limited
+        }()
+        if canReadLibrary && galleryItems.count > 6 {
+            for idx in 6..<galleryItems.count where galleryItems[idx].assetLocalIdentifier != nil {
+                galleryItems[idx].rawImageData = nil
+            }
+        }
+        savePersistedGalleryIndex()
+    }
+
+    func removeGalleryItem(_ summary: CapturedPhotoSummary, deleteFromSystemPhotos: Bool = false) {
+        removeGalleryItems([summary], deleteFromSystemPhotos: deleteFromSystemPhotos)
+    }
+
+    func removeGalleryItems(_ targets: [CapturedPhotoSummary], deleteFromSystemPhotos: Bool = false) {
+        let targetIDs = Set(targets.map(\.id))
+        let assetIDs = targets.compactMap(\.assetLocalIdentifier).filter { !$0.isEmpty }
+        galleryItems.removeAll { targetIDs.contains($0.id) }
+        lastCapturedPhoto = galleryItems.first
+        savePersistedGalleryIndex()
+
+        if deleteFromSystemPhotos && !assetIDs.isEmpty {
+            Task.detached(priority: .userInitiated) {
+                let fetched = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
+                guard fetched.count > 0 else { return }
+                try? await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.deleteAssets(fetched)
+                }
+            }
+        }
+    }
+
+    private func savePersistedGalleryIndex() {
+        let entries: [PersistedGalleryIndexEntry] = galleryItems.compactMap { item in
+            guard let localID = item.assetLocalIdentifier, !localID.isEmpty else { return nil }
+            return PersistedGalleryIndexEntry(
+                localIdentifier: localID,
+                isVideo: item.isVideo,
+                formatLabel: item.formatLabel,
+                bayerBadge: item.bayerBadge,
+                lutName: item.lutName,
+                resolutionText: item.resolutionText,
+                focalLengthText: item.focalLengthText,
+                locationText: item.locationText,
+                timestamp: item.timestamp,
+                isImportedFromAlbum: item.isImportedFromAlbum,
+                isTrueRaw: item.isTrueRaw
+            )
+        }
+        if let encoded = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(encoded, forKey: Self.galleryIndexDefaultsKey)
+        }
+    }
+
+    /// 於啟動或取得相簿讀取權限後，直接從 iOS 系統相簿讀取本 App 拍攝／匯入的相片縮圖（完全不複製檔案、不佔雙倍手機容量！）
+    func hydratePersistedGalleryFromPhotoKit() {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        guard let data = UserDefaults.standard.data(forKey: Self.galleryIndexDefaultsKey),
+              let entries = try? JSONDecoder().decode([PersistedGalleryIndexEntry].self, from: data),
+              !entries.isEmpty else { return }
+
+        let existingAssetIDs = Set(galleryItems.compactMap(\.assetLocalIdentifier))
+        let missingEntries = entries.filter { !existingAssetIDs.contains($0.localIdentifier) }
+        guard !missingEntries.isEmpty else { return }
+
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: missingEntries.map(\.localIdentifier), options: nil)
+        var assetsByID: [String: PHAsset] = [:]
+        fetchResult.enumerateObjects { asset, _, _ in
+            assetsByID[asset.localIdentifier] = asset
+        }
+
+        let validEntries = missingEntries.filter { assetsByID[$0.localIdentifier] != nil }
+        guard !validEntries.isEmpty else {
+            // 若使用者已在系統相簿刪光，同步清理本機索引
+            if galleryItems.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.galleryIndexDefaultsKey)
+            }
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var loadedItems: [CapturedPhotoSummary] = []
+            for entry in validEntries {
+                guard let asset = assetsByID[entry.localIdentifier] else { continue }
+                if let thumb = await Self.requestThumbnailImage(for: asset, targetDimension: 900) {
+                    loadedItems.append(CapturedPhotoSummary(
+                        previewImage: thumb,
+                        rawImageData: nil,
+                        assetLocalIdentifier: entry.localIdentifier,
+                        isVideo: entry.isVideo,
+                        formatLabel: entry.formatLabel,
+                        bayerBadge: entry.bayerBadge,
+                        lutName: entry.lutName,
+                        resolutionText: entry.resolutionText,
+                        focalLengthText: entry.focalLengthText,
+                        locationText: entry.locationText,
+                        timestamp: entry.timestamp,
+                        isImportedFromAlbum: entry.isImportedFromAlbum,
+                        isTrueRaw: entry.isTrueRaw
+                    ))
+                }
+            }
+            guard !loadedItems.isEmpty else { return }
+            let currentIDs = Set(self.galleryItems.compactMap(\.assetLocalIdentifier))
+            let deduped = loadedItems.filter {
+                guard let id = $0.assetLocalIdentifier else { return true }
+                return !currentIDs.contains(id)
+            }
+            self.galleryItems.append(contentsOf: deduped)
+            self.galleryItems.sort { $0.timestamp > $1.timestamp }
+            self.lastCapturedPhoto = self.galleryItems.first
+            self.savePersistedGalleryIndex()
+        }
+    }
+
+    /// 按需從系統相簿串流載入原始 DNG / JPG 完整檔案資料（供全螢幕高清放大、原生分享與暗房編輯使用，零重複佔用儲存空間）
+    func loadFullImageData(for summary: CapturedPhotoSummary) async -> Data? {
+        if let inMemory = summary.rawImageData {
+            return inMemory
+        }
+        guard let localID = summary.assetLocalIdentifier, !localID.isEmpty else { return nil }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+        guard let asset = fetched.firstObject else { return nil }
+        return await Self.streamPrimaryAssetResourceData(for: asset, preferRaw: summary.isTrueRaw)
+    }
+
+    func loadHighResDisplayImage(for summary: CapturedPhotoSummary) async -> UIImage? {
+        if summary.rawImageData != nil {
+            return summary.previewImage
+        }
+        guard let localID = summary.assetLocalIdentifier, !localID.isEmpty else {
+            return summary.previewImage
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            return summary.previewImage
+        }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+        guard let asset = fetched.firstObject else { return summary.previewImage }
+        return await Self.requestThumbnailImage(for: asset, targetDimension: 2600) ?? summary.previewImage
+    }
+
+    private nonisolated static func requestThumbnailImage(for asset: PHAsset, targetDimension: CGFloat) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            let opts = PHImageRequestOptions()
+            opts.deliveryMode = .highQualityFormat
+            opts.resizeMode = .fast
+            opts.isNetworkAccessAllowed = false
+            opts.isSynchronous = false
+            let size = CGSize(width: targetDimension, height: targetDimension)
+            var didResume = false
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: size,
+                contentMode: .aspectFit,
+                options: opts
+            ) { image, info in
+                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if !isDegraded && !didResume {
+                    didResume = true
+                    continuation.resume(returning: image)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func streamPrimaryAssetResourceData(for asset: PHAsset, preferRaw: Bool) async -> Data? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let chosen: PHAssetResource?
+        if preferRaw {
+            chosen = resources.first(where: {
+                $0.type == .alternatePhoto || $0.uniformTypeIdentifier.lowercased().contains("raw") || $0.originalFilename.lowercased().hasSuffix(".dng")
+            }) ?? resources.first
+        } else {
+            chosen = resources.first(where: { $0.type == .photo }) ?? resources.first
+        }
+        guard let targetResource = chosen else { return nil }
+
+        return await withCheckedContinuation { continuation in
+            let reqOpts = PHAssetResourceRequestOptions()
+            reqOpts.isNetworkAccessAllowed = false
+            var buffer = Data()
+            PHAssetResourceManager.default().requestData(
+                for: targetResource,
+                options: reqOpts,
+                dataReceivedHandler: { chunk in
+                    buffer.append(chunk)
+                },
+                completionHandler: { error in
+                    if error == nil && !buffer.isEmpty {
+                        continuation.resume(returning: buffer)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            )
+        }
+    }
+
+    func importLibraryPhotoToGallery(data: Data, assetIdentifier: String? = nil, lang: AppLanguage) {
         let detected = Self.detectImportedImageFormat(data: data, lang: lang)
         guard let uiImg = UIImage(data: data) else { return }
         let w = Int(uiImg.size.width * uiImg.scale)
@@ -1544,6 +1915,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let item = CapturedPhotoSummary(
             previewImage: uiImg,
             rawImageData: data,
+            assetLocalIdentifier: assetIdentifier,
             isVideo: false,
             formatLabel: detected.formatLabel,
             bayerBadge: detected.detailBadge,
@@ -1751,18 +2123,21 @@ final class CameraEngine: NSObject, ObservableObject {
                         return
                     }
 
+                    let videoIDBox = CreatedAssetIDBox()
                     let savedOK: Bool
                     do {
                         try await PHPhotoLibrary.shared().performChanges {
                             let req = PHAssetCreationRequest.forAsset()
                             req.location = loc
                             req.addResource(with: .video, fileURL: url, options: nil)
+                            videoIDBox.rawID = req.placeholderForCreatedAsset?.localIdentifier
                         }
                         savedOK = true
                     } catch {
                         savedOK = false
                     }
                     try? FileManager.default.removeItem(at: url)
+                    let capturedVideoID = videoIDBox.rawID
 
                     await MainActor.run { [weak self] in
                         guard let self else { return }
@@ -1772,6 +2147,7 @@ final class CameraEngine: NSObject, ObservableObject {
                                 self.appendGalleryItem(CapturedPhotoSummary(
                                     previewImage: UIImage(cgImage: cgBox.cgImage),
                                     rawImageData: nil,
+                                    assetLocalIdentifier: capturedVideoID,
                                     isVideo: true,
                                     formatLabel: "MOV",
                                     bayerBadge: specBadge,
@@ -2167,6 +2543,22 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         // 1. 直接從該幀所屬 AVCaptureConnection 讀取實際拍攝此幀的實體鏡頭基礎焦距，100% 杜絕切換鏡頭過渡期的畫面忽大忽小！
         let frameBaseMM: CGFloat
         if let srcDevice = (connection.inputPorts.first?.input as? AVCaptureDeviceInput)?.device {
+            if let expectedType = pendingTransitionDeviceType,
+               let expectedPos = pendingTransitionPosition,
+               srcDevice.deviceType == expectedType,
+               srcDevice.position == expectedPos {
+                arrivedTransitionFrames += 1
+                if arrivedTransitionFrames >= 2 {
+                    pendingTransitionDeviceType = nil
+                    pendingTransitionPosition = nil
+                    Task { @MainActor [weak self] in
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            self?.isTransitioningLens = false
+                        }
+                    }
+                }
+            }
+
             if srcDevice.position == .front {
                 frameBaseMM = frontLensBaseMM
             } else {
@@ -2209,6 +2601,47 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         }
 
         renderer.updateFrame(image, frameBaseMM: frameBaseMM)
+
+        // 3. 節流計算 32-bin 即時亮度直方圖 (~7fps, GPU CIAreaHistogram 僅 512 bytes，完全不影響 60fps 預覽)
+        let nowTS = CFAbsoluteTimeGetCurrent()
+        if activeHistogramEnabled && (nowTS - lastHistogramTimestamp) >= 0.14 {
+            lastHistogramTimestamp = nowTS
+            let ext = image.extent
+            if ext.width > 16, ext.height > 16,
+               let histFilter = CIFilter(name: "CIAreaHistogram", parameters: [
+                   kCIInputImageKey: image,
+                   kCIInputExtentKey: CIVector(cgRect: ext),
+                   "inputCount": 32,
+                   "inputScale": 1.0
+               ]),
+               let histOut = histFilter.outputImage {
+                var rawFloats = [Float](repeating: 0, count: 32 * 4)
+                photoCIContext.render(
+                    histOut,
+                    toBitmap: &rawFloats,
+                    rowBytes: 32 * 4 * MemoryLayout<Float>.size,
+                    bounds: CGRect(x: 0, y: 0, width: 32, height: 1),
+                    format: .RGBAf,
+                    colorSpace: nil
+                )
+                var lumaBins = [Float](repeating: 0, count: 32)
+                var peak: Float = 0.0001
+                for i in 0..<32 {
+                    let r = max(0, rawFloats[i * 4])
+                    let g = max(0, rawFloats[i * 4 + 1])
+                    let b = max(0, rawFloats[i * 4 + 2])
+                    let y = sqrtf(0.2126 * r + 0.7152 * g + 0.0722 * b)
+                    lumaBins[i] = y
+                    if y > peak { peak = y }
+                }
+                let normalized = lumaBins.map { min(1.0, max(0.03, $0 / peak)) }
+                let clipped = (rawFloats[31 * 4] + rawFloats[31 * 4 + 1] + rawFloats[31 * 4 + 2]) > 0.08
+                Task { @MainActor [weak self] in
+                    self?.histogramBins = normalized
+                    self?.hasHighlightClipping = clipped
+                }
+            }
+        }
 
         if isRecordingOnVideoQueue {
             let targetMM = activeTargetEquivalentMM
@@ -2355,7 +2788,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                 return
             }
 
-            let (success, savedTag) = await Self.saveToPhotoLibraryAsync(
+            let saveResult = await Self.saveToPhotoLibraryAsync(
                 effectiveFormat: effectiveFormat,
                 rawData: fileData,
                 jpegData: processedJpegData,
@@ -2366,14 +2799,15 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isCapturing = false
-                if success {
-                    self.showToast("✓ \(savedTag)")
+                if saveResult.success {
+                    self.showToast("✓ \(saveResult.savedTag)")
                     switch effectiveFormat {
                     case .dng:
                         if let rawPreview = rawThumbDataSnapshot.flatMap({ UIImage(data: $0) }) {
                             self.appendGalleryItem(CapturedPhotoSummary(
                                 previewImage: rawPreview,
                                 rawImageData: fileData,
+                                assetLocalIdentifier: saveResult.rawLocalID,
                                 isVideo: false,
                                 formatLabel: "DNG",
                                 bayerBadge: sensorCode,
@@ -2392,6 +2826,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                             self.appendGalleryItem(CapturedPhotoSummary(
                                 previewImage: rawPreview,
                                 rawImageData: fileData,
+                                assetLocalIdentifier: saveResult.rawLocalID,
                                 isVideo: false,
                                 formatLabel: "DNG",
                                 bayerBadge: sensorCode,
@@ -2407,6 +2842,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                             self.appendGalleryItem(CapturedPhotoSummary(
                                 previewImage: jpgPreview,
                                 rawImageData: processedJpegData,
+                                assetLocalIdentifier: saveResult.jpgLocalID,
                                 isVideo: false,
                                 formatLabel: "JPG",
                                 bayerBadge: sensorCode,
@@ -2424,6 +2860,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                             self.appendGalleryItem(CapturedPhotoSummary(
                                 previewImage: thumbUIImage,
                                 rawImageData: processedJpegData,
+                                assetLocalIdentifier: saveResult.jpgLocalID,
                                 isVideo: false,
                                 formatLabel: "JPG",
                                 bayerBadge: isVerifiedRaw ? sensorCode : "YUV Standard",
@@ -2443,13 +2880,19 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
         }
     }
 
+    private final class CreatedAssetIDBox: @unchecked Sendable {
+        var rawID: String? = nil
+        var jpgID: String? = nil
+    }
+
     private nonisolated static func saveToPhotoLibraryAsync(
         effectiveFormat: PhotoSaveFormat,
         rawData: Data,
         jpegData: Data,
         location: CLLocation?,
         stamp: Int
-    ) async -> (Bool, String) {
+    ) async -> (success: Bool, savedTag: String, rawLocalID: String?, jpgLocalID: String?) {
+        let idBox = CreatedAssetIDBox()
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 switch effectiveFormat {
@@ -2460,6 +2903,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                     jpgOpts.uniformTypeIdentifier = "public.jpeg"
                     jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
                     req.addResource(with: .photo, data: jpegData, options: jpgOpts)
+                    idBox.jpgID = req.placeholderForCreatedAsset?.localIdentifier
 
                 case .dng:
                     let req = PHAssetCreationRequest.forAsset()
@@ -2468,15 +2912,16 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                     rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
                     rawOpts.originalFilename = "ZSC_\(stamp).DNG"
                     req.addResource(with: .photo, data: rawData, options: rawOpts)
+                    idBox.rawID = req.placeholderForCreatedAsset?.localIdentifier
 
                 case .rawPlusJpeg:
-                    // 直接在系統相簿與 App 內各自建立兩張獨立相片：1 張純 DNG 原圖 + 1 張套用濾鏡後的零銳化 JPG
                     let reqRaw = PHAssetCreationRequest.forAsset()
                     reqRaw.location = location
                     let rawOpts = PHAssetResourceCreationOptions()
                     rawOpts.uniformTypeIdentifier = "com.adobe.raw-image"
                     rawOpts.originalFilename = "ZSC_\(stamp).DNG"
                     reqRaw.addResource(with: .photo, data: rawData, options: rawOpts)
+                    idBox.rawID = reqRaw.placeholderForCreatedAsset?.localIdentifier
 
                     let reqJpg = PHAssetCreationRequest.forAsset()
                     reqJpg.location = location
@@ -2484,11 +2929,40 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                     jpgOpts.uniformTypeIdentifier = "public.jpeg"
                     jpgOpts.originalFilename = "ZSC_\(stamp).JPG"
                     reqJpg.addResource(with: .photo, data: jpegData, options: jpgOpts)
+                    idBox.jpgID = reqJpg.placeholderForCreatedAsset?.localIdentifier
                 }
             }
-            return (true, effectiveFormat == .rawPlusJpeg ? "RAW + JPG" : effectiveFormat.rawValue)
+            return (
+                true,
+                effectiveFormat == .rawPlusJpeg ? "RAW + JPG" : effectiveFormat.rawValue,
+                idBox.rawID,
+                idBox.jpgID
+            )
         } catch {
-            return (false, effectiveFormat.rawValue)
+            return (false, effectiveFormat.rawValue, nil, nil)
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+extension CameraEngine: AVCaptureSessionControlsDelegate {
+    nonisolated func sessionControlsDidBecomeActive(_ session: AVCaptureSession) {}
+
+    nonisolated func sessionControlsWillEnterFullscreenAppearance(_ session: AVCaptureSession) {
+        Task { @MainActor [weak self] in
+            self?.isSystemCameraControlFullscreen = true
+        }
+    }
+
+    nonisolated func sessionControlsWillExitFullscreenAppearance(_ session: AVCaptureSession) {
+        Task { @MainActor [weak self] in
+            self?.isSystemCameraControlFullscreen = false
+        }
+    }
+
+    nonisolated func sessionControlsDidBecomeInactive(_ session: AVCaptureSession) {
+        Task { @MainActor [weak self] in
+            self?.isSystemCameraControlFullscreen = false
         }
     }
 }
