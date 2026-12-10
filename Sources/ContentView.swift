@@ -99,15 +99,16 @@ struct ContentView: View {
             cam.setPerformanceThrottled(phase != .active)
             if phase == .active {
                 consumePendingLaunchMode()
+                if galleryShouldStayOpen && !showGallerySheet {
+                    showGallerySheet = true
+                }
             }
         }
         .onChange(of: showGallerySheet) { isOpen in
-            if !isOpen && galleryShouldStayOpen {
-                // 相簿被系統意外收回（例如首次授權相簿、加入照片後）時，自動回到相簿
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 450_000_000)
-                    if galleryShouldStayOpen { showGallerySheet = true }
-                }
+            // App 在前景時關閉相簿 = 使用者主動關閉；系統授權視窗期間被收掉則保留，回前景後重開
+            if !isOpen && scenePhase == .active {
+                galleryShouldStayOpen = false
+                UserDefaults.standard.removeObject(forKey: "zsc_gallery_open_at")
             }
         }
         .onOpenURL { url in
@@ -236,7 +237,6 @@ struct ContentView: View {
                 galleryShouldStayOpen = false
                 UserDefaults.standard.removeObject(forKey: "zsc_gallery_open_at")
             })
-            .interactiveDismissDisabled(true)
         }
     }
 

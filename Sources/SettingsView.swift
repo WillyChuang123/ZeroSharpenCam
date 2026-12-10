@@ -104,7 +104,7 @@ struct SettingsView: View {
                 } footer: {
                     Text(settings.tr(
                         "RAW 固定為 12MP 原始解析度，不加任何銳化。「保留上次拍攝設定」只會把焦距、濾鏡、比例與格式記在這支手機上，不會外傳。",
-                        "RAW is fixed at 12MP with no sharpening. "Preserve Last Camera Settings" only remembers your focal length, filter, ratio and format on this phone."
+                        "RAW is fixed at 12MP with no sharpening. \"Preserve Last Camera Settings\" only remembers your focal length, filter, ratio and format on this phone."
                     ))
                 }
 
