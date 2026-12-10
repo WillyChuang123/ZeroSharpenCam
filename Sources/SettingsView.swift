@@ -6,6 +6,17 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showTutorialSheet = false
+    @Environment(\.colorScheme) private var colorScheme
+    /// 設定頁外觀：dark（預設，維持原本風格）/ light / system
+    @AppStorage("zsc_settings_appearance") private var appearanceRaw: String = "dark"
+
+    private var preferredScheme: ColorScheme? {
+        switch appearanceRaw {
+        case "light": return .light
+        case "system": return nil
+        default: return .dark
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -24,8 +35,20 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    Picker(settings.tr("設定頁外觀", "Settings Appearance"), selection: $appearanceRaw) {
+                        Text(settings.tr("深色", "Dark")).tag("dark")
+                        Text(settings.tr("淺色", "Light")).tag("light")
+                        Text(settings.tr("跟隨系統", "System")).tag("system")
+                    }
+                    .pickerStyle(.segmented)
                 } header: {
                     Text(settings.tr("語言 / Language", "Language / 語言"))
+                } footer: {
+                    Text(settings.tr(
+                        "外觀只套用在設定頁；相機畫面與相片集維持深色，避免干擾取景。",
+                        "Appearance applies to Settings only. The camera and Gallery stay dark so they don't distract framing."
+                    ))
                 }
 
                 // 2. 基本相片設定
@@ -93,7 +116,7 @@ struct SettingsView: View {
                     Text(settings.tr("基本相片設定", "Photo Settings"))
                 } footer: {
                     Text(settings.tr(
-                        "RAW 固定為 12MP 原始解析度，不加任何銳化。「保留上次拍攝設定」只會把焦距、濾鏡、比例與格式記在這支手機上，不會外傳。",
+                        "RAW 固定為 12MP 原始解析度，不加任何銳化。「保留上次拍攝設定」只會把焦距、濾鏡、比例與格式記在這支手機上。",
                         "RAW is fixed at 12MP with no sharpening. \"Preserve Last Camera Settings\" only remembers your focal length, filter, ratio and format on this phone."
                     ))
                 }
@@ -164,7 +187,7 @@ struct SettingsView: View {
                     PermissionRow(
                         icon: "camera",
                         title: settings.tr("相機權限", "Camera"),
-                        subtitle: settings.tr("拍攝 Bayer RAW、錄影與即時預覽", "Pure RAW photo, video & live preview"),
+                        subtitle: settings.tr("拍攝 RAW、錄影與即時預覽", "Pure RAW photo, video & live preview"),
                         state: settings.cameraPermission,
                         lang: settings.language
                     ) {
@@ -220,21 +243,21 @@ struct SettingsView: View {
                             Image(systemName: "book")
                                 .symbolRenderingMode(.monochrome)
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(.yellow)
+                                .foregroundColor(Color.zscAccent(colorScheme))
                                 .frame(width: 26)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(settings.tr("操作手勢教學與 iPhone 捷徑設置", "Gesture Guide & Quick-Launch Shortcuts"))
                                     .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(.white)
+                                    .foregroundColor(.primary)
                                 Text(settings.tr("手勢操作、動作按鈕與快速開啟相機", "Gestures, Action Button & quick camera launch"))
                                     .font(.system(size: 11))
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(.secondary)
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.gray)
+                                .foregroundColor(.secondary)
                         }
                         .padding(.vertical, 2)
                     }
@@ -261,7 +284,7 @@ struct SettingsView: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .foregroundColor(.yellow)
+                    .foregroundColor(Color.zscAccent(colorScheme))
                 }
             }
             .onAppear {
@@ -271,11 +294,19 @@ struct SettingsView: View {
                 TutorialGuideView(settings: settings)
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(preferredScheme)
+    }
+}
+
+private extension Color {
+    /// 深色用亮黃；淺色背景上亮黃對比不足，改用較深的琥珀色
+    static func zscAccent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? .yellow : Color(red: 0.78, green: 0.52, blue: 0.0)
     }
 }
 
 private struct PermissionRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let icon: String
     let title: String
     let subtitle: String
@@ -289,16 +320,16 @@ private struct PermissionRow: View {
                 Image(systemName: icon)
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.yellow)
+                    .foregroundColor(Color.zscAccent(colorScheme))
                     .frame(width: 26)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white)
+                        .foregroundColor(.primary)
                     Text(subtitle)
                         .font(.system(size: 11))
-                        .foregroundColor(.gray)
+                        .foregroundColor(.secondary)
                 }
 
                 Spacer()

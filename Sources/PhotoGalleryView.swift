@@ -144,25 +144,31 @@ struct PhotoGalleryView: View {
                     }
                 }
 
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    // 永遠保留在工具列中（空相簿時隱藏），避免第一次加入相片時工具列結構改變、
-                    // 連帶打斷正在收起的系統相片選擇器而把整個相簿一起帶走
-                    Button(isSelectionMode ? settings.tr("完成", "Done") : settings.tr("多選", "Select")) {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            isSelectionMode.toggle()
-                            if !isSelectionMode {
-                                selectedIDs.removeAll()
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    // 單一工具列項目 + 固定結構：「多選」永遠存在，空相簿時寬度收成 0，
+                    // 既不會預留空位，也不會在第一次加入相片時改變工具列結構
+                    let isEmptyGallery = cam.galleryItems.isEmpty
+                    HStack(spacing: isEmptyGallery ? 0 : 14) {
+                        Button(isSelectionMode ? settings.tr("完成", "Done") : settings.tr("多選", "Select")) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isSelectionMode.toggle()
+                                if !isSelectionMode {
+                                    selectedIDs.removeAll()
+                                }
                             }
                         }
-                    }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(isSelectionMode ? .yellow : .white)
-                    .opacity(cam.galleryItems.isEmpty ? 0 : 1)
-                    .allowsHitTesting(!cam.galleryItems.isEmpty)
-                    .accessibilityHidden(cam.galleryItems.isEmpty)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(isSelectionMode ? .yellow : .white)
+                        .fixedSize()
+                        .frame(width: isEmptyGallery ? 0 : nil)
+                        .clipped()
+                        .opacity(isEmptyGallery ? 0 : 1)
+                        .allowsHitTesting(!isEmptyGallery)
+                        .accessibilityHidden(isEmptyGallery)
 
-                    if !isSelectionMode {
-                        addAlbumPhotoToolbarControl
+                        if !isSelectionMode {
+                            addAlbumPhotoToolbarControl
+                        }
                     }
                 }
             }

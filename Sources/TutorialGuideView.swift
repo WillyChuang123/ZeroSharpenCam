@@ -7,6 +7,17 @@ struct TutorialGuideView: View {
 
     @State private var selectedSection = 0
     @State private var copiedTag: String? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    /// 與設定頁共用同一個外觀選項（dark / light / system）
+    @AppStorage("zsc_settings_appearance") private var appearanceRaw: String = "dark"
+
+    private var preferredScheme: ColorScheme? {
+        switch appearanceRaw {
+        case "light": return .light
+        case "system": return nil
+        default: return .dark
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -29,7 +40,7 @@ struct TutorialGuideView: View {
                     }
                 }
             }
-            .background(Color.black.ignoresSafeArea())
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(settings.tr("使用教學與捷徑", "Guide & Shortcuts"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -38,11 +49,11 @@ struct TutorialGuideView: View {
                         dismiss()
                     }
                     .fontWeight(.bold)
-                    .foregroundColor(.yellow)
+                    .foregroundColor(Color.tutorialAccent(colorScheme))
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(preferredScheme)
     }
 
     // MARK: - 分頁 1：手勢與純 Bayer RAW 驗證教學
@@ -68,11 +79,11 @@ struct TutorialGuideView: View {
                 title: settings.tr("2. 單手焦段滑選、框線裁切、直方圖與水平儀", "2. Thumb-Zone Focal Scrub, Framelines, Histogram & Level"),
                 bullets: [
                     settings.tr(
-                        "快捷膠囊已下移至大拇指舒適區：「單點焦段鈕」依序切換，「長按焦段鈕並左右滑動」可一次展開 13 / 24 / 26 / 28 / 35 / 50mm 與望遠端快速滑選；切換實體鏡頭時自動以磨砂模糊柔順過渡。",
-                        "Single-tap the focal button to cycle, or press-and-hold + slide horizontally to scrub across 13 / 24 / 26 / 28 / 35 / 50mm & Telephoto presets with frosted lens-switch transitions."
+                        "「單點焦段鈕」依序切換，「長按焦段鈕並左右滑動」可一次展開 13 / 24 / 26 / 28 / 35 / 50mm 與望遠端快速滑選。",
+                        "Single-tap the focal button to cycle, or press-and-hold + slide horizontally to scrub across 13 / 24 / 26 / 28 / 35 / 50mm."
                     ),
                     settings.tr(
-                        "新增獨立「EV 按鈕」（單點歸零 0.0、長按上下/左右滑動微調補償）。於「設定 → 觀景窗」可自由開關「即時亮度直方圖」、「電子水平儀」與旁軸相機風格的「同畫面焦段裁切框線」。橫拍時介面圖示會自動跟隨旋轉。",
+                        "「EV 按鈕」（單點歸零 0.0、長按上下/左右滑動微調補償）。於「設定 → 觀景窗」可自由開關「即時亮度直方圖」、「電子水平儀」與旁軸相機風格的「同畫面焦段裁切框線」。橫拍時介面圖示會自動跟隨旋轉。",
                         "Dedicated EV button supports tap-to-reset and hold-to-scrub. Toggle Live Histogram, Horizon Spirit Level, and Leica/GR-style in-frame Focal Crop Framelines in Settings."
                     )
                 ]
@@ -141,7 +152,7 @@ struct TutorialGuideView: View {
                         "Once the app is open, lightly press Camera Control and slide to change focal length or exposure. Press fully to shoot."
                     ),
                     settings.tr(
-                        "目前 iOS 只允許特定相機擴充的 App 設為「按一下開啟」，所以第三方 App 暫時不能指定給它。想快速開啟請用動作按鈕或鎖定畫面。",
+                        "目前 iOS 只允許特定相機擴充的 App 設為「按一下開啟」，第三方 App 暫時不能指定。想快速開啟請用動作按鈕或鎖定畫面。",
                         "iOS currently only lets camera-extension apps be set as the Camera Control launcher, so quick launch uses the Action Button or Lock Screen instead."
                     )
                 ]
@@ -177,10 +188,10 @@ struct TutorialGuideView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "link.circle.fill")
-                        .foregroundColor(.yellow)
+                        .foregroundColor(Color.tutorialAccent(colorScheme))
                     Text(settings.tr("進階捷徑網址 (直達拍照或錄影模式)", "Direct Mode URL Schemes"))
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(.primary)
                 }
 
                 Text(settings.tr(
@@ -188,7 +199,7 @@ struct TutorialGuideView: View {
                     "Use 'Open URLs' in iOS Shortcuts with either link below to jump straight into Pure RAW Photo or LUT Video mode:"
                 ))
                 .font(.system(size: 12))
-                .foregroundColor(.white.opacity(0.75))
+                .foregroundColor(.secondary)
 
                 urlCopyRow(
                     title: settings.tr("直達拍照模式", "Photo Mode"),
@@ -220,7 +231,7 @@ struct TutorialGuideView: View {
                 .padding(.top, 4)
             }
             .padding(15)
-            .background(Color.white.opacity(0.08))
+            .background(Color(.secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
@@ -230,10 +241,10 @@ struct TutorialGuideView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.gray)
+                    .foregroundColor(.secondary)
                 Text(scheme)
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundColor(.yellow)
+                    .foregroundColor(Color.tutorialAccent(colorScheme))
             }
             Spacer()
             Button {
@@ -248,18 +259,26 @@ struct TutorialGuideView: View {
                     .font(.system(size: 11, weight: .bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(copiedTag == scheme ? Color.green : Color.white.opacity(0.16))
-                    .foregroundColor(copiedTag == scheme ? .black : .white)
+                    .background(copiedTag == scheme ? Color.green : Color.primary.opacity(0.12))
+                    .foregroundColor(copiedTag == scheme ? .black : .primary)
                     .clipShape(Capsule())
             }
         }
         .padding(10)
-        .background(Color.black.opacity(0.35))
+        .background(Color.primary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
+private extension Color {
+    /// 深色用亮黃；淺色背景改用較深的琥珀色以維持對比
+    static func tutorialAccent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? .yellow : Color(red: 0.78, green: 0.52, blue: 0.0)
+    }
+}
+
 private struct GuideCard: View {
+    @Environment(\.colorScheme) private var colorScheme
     let icon: String
     let title: String
     let bullets: [String]
@@ -269,26 +288,26 @@ private struct GuideCard: View {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.yellow)
+                    .foregroundColor(Color.tutorialAccent(colorScheme))
                 Text(title)
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
+                    .foregroundColor(.primary)
             }
 
             ForEach(bullets, id: \.self) { text in
                 HStack(alignment: .top, spacing: 6) {
                     Text("•")
-                        .foregroundColor(.yellow)
+                        .foregroundColor(Color.tutorialAccent(colorScheme))
                     Text(text)
                         .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.82))
+                        .foregroundColor(.primary.opacity(0.82))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(Color.white.opacity(0.08))
+        .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }

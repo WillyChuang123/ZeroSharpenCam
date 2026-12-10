@@ -82,6 +82,7 @@ struct ContentView: View {
 
             // 頂層 2：懸浮毛玻璃介面
             floatingGlassOverlay
+                .environment(\.uiRotation, cam.uiRotationDegrees)
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -395,29 +396,6 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 中央毛玻璃浮動數值 HUD（支援橫向自動旋轉）
-                if let hud = activeFloatingHUDContent {
-                    VStack(spacing: 4) {
-                        Text(hud.title)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.yellow)
-                        Text(hud.value)
-                            .font(.system(size: 22, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white)
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
-                    .background(.ultraThinMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
-                    )
-                    .rotationEffect(.degrees(cam.uiRotationDegrees))
-                    .position(x: cropFrame.midX, y: cropFrame.midY)
-                    .allowsHitTesting(false)
-                }
-
                 if cam.countdownRemaining > 0 {
                     Text("\(cam.countdownRemaining)")
                         .font(.system(size: 86, weight: .heavy, design: .rounded))
@@ -467,7 +445,24 @@ struct ContentView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 4)
 
-            if let toast = cam.toastMessage {
+            // 調整參數時的即時數值：縮成一顆小膠囊，顯示在頂部（與提示訊息同一個位置），不再蓋住畫面中央
+            if let hud = activeFloatingHUDContent {
+                HStack(spacing: 7) {
+                    Text(hud.title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.7))
+                    Text(hud.value)
+                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                .allowsHitTesting(false)
+                .transition(AnyTransition.opacity)
+            } else if let toast = cam.toastMessage {
                 Text(toast)
                     .font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 12)
@@ -638,6 +633,8 @@ struct ContentView: View {
                         hasClipping: cam.hasHighlightClipping
                     )
                     .rotationEffect(.degrees(cam.uiRotationDegrees))
+                    // 直方圖本體約 84×32；橫向時改保留 32×84 的版面空間，旋轉後才不會往上蓋到資訊欄
+                    .frame(width: isUISideways ? 32 : 84, height: isUISideways ? 84 : 32)
                 }
 
                 if settings.showLiveLocation && !settings.liveLocationText.isEmpty && !isControlsHidden {
@@ -658,6 +655,9 @@ struct ContentView: View {
             }
         }
     }
+
+    /// 手機橫拿時（UI 旋轉約 ±90°）
+    private var isUISideways: Bool { abs(cam.uiRotationDegrees) > 45 }
 
     private var topPrimarySpecText: String {
         if cam.captureMode == .video {
@@ -806,8 +806,10 @@ struct ContentView: View {
             || cam.isUsingFrontCamera
         return Text(cam.formattedFocalMM)
             .font(.system(size: 11, weight: .bold, design: .monospaced))
+            .fixedSize()
+            .rotationEffect(.degrees(cam.uiRotationDegrees))
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, isUISideways ? 12 : 7)
             .background(
                 isLongPressScrubbingFocal
                     ? Color.yellow
@@ -874,8 +876,10 @@ struct ContentView: View {
             Text(String(format: "%+.1f", cam.evBias))
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
         }
+        .fixedSize()
+        .rotationEffect(.degrees(cam.uiRotationDegrees))
         .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.vertical, isUISideways ? 12 : 7)
         .background(
             isScrubbingEVButton
                 ? Color.yellow
@@ -1296,8 +1300,9 @@ struct ContentView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
+        .rotationEffect(.degrees(cam.uiRotationDegrees))
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
+        .padding(.vertical, isUISideways ? 8 : 6)
         .background(
             isScrubbing
                 ? Color.yellow
@@ -1396,8 +1401,10 @@ struct ContentView: View {
                     } label: {
                         Text(mode.title(lang: settings.language))
                             .font(.system(size: 11, weight: .bold))
+                            .fixedSize()
+                            .rotationEffect(.degrees(cam.uiRotationDegrees))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, isUISideways ? 10 : 6)
                             .background(selected ? (mode == .video ? Color.red : Color.yellow) : Color.clear)
                             .foregroundColor(selected ? (mode == .video ? .white : .black) : .white.opacity(0.75))
                             .clipShape(Capsule())
@@ -1537,6 +1544,7 @@ struct ContentView: View {
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .lineLimit(1)
         }
+        .rotationEffect(.degrees(cam.uiRotationDegrees))
         .frame(width: 46, height: 46)
         .background {
             if isScrubbingLUTIntensity {
@@ -1676,11 +1684,23 @@ struct ContentView: View {
 }
 
 // MARK: - 子元件
+private struct UIRotationKey: EnvironmentKey {
+    static let defaultValue: Double = 0
+}
+
+private extension EnvironmentValues {
+    var uiRotation: Double {
+        get { self[UIRotationKey.self] }
+        set { self[UIRotationKey.self] = newValue }
+    }
+}
+
 private struct GlassCapsuleItem: View {
     let icon: String?
     let label: String?
     let isHighlighted: Bool
     let action: () -> Void
+    @Environment(\.uiRotation) private var uiRotation
 
     var body: some View {
         Button(action: action) {
@@ -1695,8 +1715,10 @@ private struct GlassCapsuleItem: View {
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                 }
             }
+            .fixedSize()
+            .rotationEffect(.degrees(uiRotation))
             .padding(.horizontal, 11)
-            .padding(.vertical, 7)
+            .padding(.vertical, abs(uiRotation) > 45 ? 12 : 7)
             .background(isHighlighted ? Color.yellow.opacity(0.24) : Color.clear)
             .foregroundColor(isHighlighted ? .yellow : .white)
             .clipShape(Capsule())

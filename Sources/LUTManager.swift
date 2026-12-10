@@ -184,7 +184,7 @@ enum LUTManager {
         // 1. Bundle 內建官方富士 3D LUT (經 F-Log/F-Gamut 校準轉換之 ETN.cube / EBB.cube) 及其他隨附 .cube
         var handledBundleFiles = Set<String>()
         let officialBundledMeta: [(file: String, code: String, zh: String, en: String)] = [
-            ("ETN", "ETN", "富士官方 ETERNA", "Fuji Official Eterna"),
+            ("ETN", "ETN", "富士 官方 ETERNA", "Fuji Official Eterna"),
             ("XME", "XME", "富士 X-M5 ETERNA", "Fuji X-M5 Eterna"),
             ("EBB", "EBB", "富士官方 ETERNA 跳漂", "Fuji Eterna Bleach"),
             ("WDR", "WDR", "富士官方 WDR 寬動態", "Fuji Official WDR")
@@ -446,14 +446,23 @@ enum LUTManager {
         let hShiftA = clamp((highCount > 10 ? highA / highCount : 0) * 0.72, -0.068, 0.068)
         let hShiftB = clamp((highCount > 10 ? highB / highCount : 0) * 0.72, -0.068, 0.068)
 
-        let contrastScale = clamp(0.84 + (stdL - 0.21) * 1.25, 0.78, 1.28)
+        // 一般對比的照片 (stdL≈0.22) 對應 1.0＝不改變反差；參考照片比較平／比較硬才相對降低／提高。
+        // 舊版基準是 0.84，會讓每組風格都固定變灰、白點也被壓低。
+        let contrastScale = clamp(1.0 + (stdL - 0.22) * 1.25, 0.82, 1.28)
         let blackLift = clamp((meanL - 0.48) * 0.16, -0.030, 0.052)
         let satScale = clamp(meanChroma / 0.056, 0.68, 1.38)
 
         let dim = 25
         let denom = Float(dim - 1)
+        // 把抓到的各項參數一併寫進 .cube 註解（解析時會被略過，不影響套用），方便日後檢視或除錯
+        let paramComment = String(
+            format: "# ZSC_STYLE v2 meanL=%.3f stdL=%.3f chroma=%.4f contrast=%.3f blackLift=%.4f saturation=%.3f shadowAB=%.4f,%.4f midAB=%.4f,%.4f highAB=%.4f,%.4f",
+            meanL, stdL, meanChroma, contrastScale, blackLift, satScale,
+            sShiftA, sShiftB, mShiftA, mShiftB, hShiftA, hShiftB
+        )
         var cubeLines: [String] = [
             "# ZeroSharpenCam Custom Style LUT",
+            paramComment,
             "LUT_3D_SIZE \(dim)"
         ]
         cubeLines.reserveCapacity(dim * dim * dim + 2)
@@ -498,9 +507,13 @@ enum LUTManager {
         guard let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
               let fSize = attr[.size] as? Int,
               fSize <= maxAllowedCubeFileBytes,
-              let content = try? String(contentsOf: url, encoding: .utf8) else {
+              var content = (try? String(contentsOf: url, encoding: .utf8))
+                ?? (try? String(contentsOf: url, encoding: .isoLatin1)) else {
             return nil
         }
+        // 部分軟體匯出的 .cube 帶有 UTF-8 BOM，會讓第一行（常是 LUT_3D_SIZE / TITLE）無法辨識；
+        // 另外標題含非 UTF-8 字元（Latin-1）的檔案也改用備援編碼讀取
+        if content.hasPrefix("\u{FEFF}") { content.removeFirst() }
 
         var size = 0
         var cubeFloats: [Float] = []
