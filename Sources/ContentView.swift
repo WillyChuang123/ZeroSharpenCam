@@ -22,6 +22,14 @@ struct ContentView: View {
     @State private var showSettingsSheet = false
     @State private var showGallerySheet = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showLUTManagerSheet = false
+    /// 全 App 共用外觀（dark 預設 / light / system）
+    @AppStorage(ZSCAppearance.storageKey) private var appearanceRaw: String = "dark"
+
+    /// 這個 view 自己套用 preferredColorScheme，所以要用「實際生效」的外觀而不是環境值
+    private var effScheme: ColorScheme { ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme }
+    private var accent: Color { Color.zscAccent(effScheme) }
     // 長按上下／左右滑動微調狀態
     @State private var scrubbingManualParam: ManualParameter? = nil
     @State private var manualDragAnchor: Double? = nil
@@ -61,12 +69,12 @@ struct ContentView: View {
 
     /// 環狀無限捲軸項目：index 0 為 nil (原圖/OFF)，右方為 3 字母底片與系統濾鏡，末端（即環狀 index -1 原圖正左方！）為最多 5 組自訂風格
     private var circularLUTRing: [LUTItem?] {
-        [nil] + cam.availableLUTs
+        [nil] + cam.visibleLUTs
     }
 
     private var currentRingIndex: Int {
         guard let sel = cam.selectedLUT else { return 0 }
-        if let idx = cam.availableLUTs.firstIndex(where: { $0.id == sel.id }) {
+        if let idx = cam.visibleLUTs.firstIndex(where: { $0.id == sel.id }) {
             return idx + 1
         }
         return 0
@@ -74,7 +82,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            (effScheme == .dark ? Color.black : Color(.systemGroupedBackground)).ignoresSafeArea()
 
             // 底層 1：固定全螢幕觀景窗 (任何選單或按鈕開關皆絕不改變影像大小)
             fixedViewfinderLayer
@@ -84,7 +92,9 @@ struct ContentView: View {
             floatingGlassOverlay
                 .environment(\.uiRotation, cam.uiRotationDegrees)
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ZSCAppearance.scheme(for: appearanceRaw))
+        .onAppear { applyViewfinderBackdrop() }
+        .onValueChange(of: effScheme) { _ in applyViewfinderBackdrop() }
         .onAppear {
             cam.reloadLUTCatalog(lang: settings.language)
             syncSettingsToEngine()
@@ -94,7 +104,7 @@ struct ContentView: View {
             )
             consumePendingLaunchMode()
         }
-        .onChange(of: scenePhase) { phase in
+        .onValueChange(of: scenePhase) { phase in
             cam.setPerformanceThrottled(phase != .active)
             if phase == .active {
                 consumePendingLaunchMode()
@@ -224,6 +234,9 @@ struct ContentView: View {
         .sheet(isPresented: $showGallerySheet) {
             PhotoGalleryView(cam: cam, settings: settings)
         }
+        .sheet(isPresented: $showLUTManagerSheet) {
+            LUTListManagerView(cam: cam, settings: settings)
+        }
     }
 
     /// 快捷指令（動作按鈕）指定的啟動模式
@@ -255,6 +268,14 @@ struct ContentView: View {
         }
     }
 
+    /// 觀景窗外框以外的留白底色（渲染器內繪製，需與 App 外觀同步）
+    private func applyViewfinderBackdrop() {
+        let color: UIColor = (effScheme == .dark)
+            ? .black
+            : UIColor(red: 0.949, green: 0.949, blue: 0.969, alpha: 1.0)
+        cam.renderer.setLetterboxColor(color)
+    }
+
     private func fireImpactHaptic() {
         if settings.hapticsEnabled {
             shutterHaptic.impactOccurred()
@@ -268,7 +289,13 @@ struct ContentView: View {
                 ? (9.0 / 16.0)
                 : cam.aspectRatio.portraitWidthToHeight
             let vfOffsetY: CGFloat = (settings.displayMode == .cropFit && cam.captureMode == .photo) ? -44.0 : 0.0
-            let rawCrop = calculateActiveCropRect(in: geo.size, portraitRatio: activeRatio)
+            // 固定取景框：拍照時一律先取 3:4 直向框（置中），各種比例（4:3 / 3:2 / 16:9 / 1:1）都放在這個框內，
+            // 切換比例時外框位置與大小不會跳動；錄影則使用整個畫面。需與 MetalCameraRenderer 的取景框計算一致
+            let boxRect: CGRect = (cam.captureMode == .photo)
+                ? calculateActiveCropRect(in: geo.size, portraitRatio: 3.0 / 4.0)
+                : CGRect(origin: .zero, size: geo.size)
+            let rawCrop = calculateActiveCropRect(in: boxRect.size, portraitRatio: activeRatio)
+                .offsetBy(dx: boxRect.minX, dy: boxRect.minY)
             let cropFrame = rawCrop.offsetBy(dx: 0, dy: vfOffsetY)
 
             ZStack {
@@ -311,8 +338,18 @@ struct ContentView: View {
                     }
                 )
                     .frame(width: geo.size.width, height: geo.size.height)
-                    .blur(radius: cam.isTransitioningLens ? 16 : 0)
-                    .overlay(Color.black.opacity(cam.isTransitioningLens ? 0.14 : 0))
+                    // 鏡頭切換過渡的模糊已改在 Metal 渲染器內只作用於影像本身；
+                    // 這裡的壓暗也只蓋在取景範圍內，外框大小與位置在切換焦段時完全不變
+                    .overlay(alignment: .topLeading) {
+                        let dimRect = (settings.displayMode == .fullScreenFill && cam.captureMode == .photo)
+                            ? CGRect(origin: .zero, size: geo.size)
+                            : rawCrop
+                        Rectangle()
+                            .fill(Color.black.opacity(cam.isTransitioningLens ? 0.14 : 0))
+                            .frame(width: dimRect.width, height: dimRect.height)
+                            .offset(x: dimRect.minX, y: dimRect.minY)
+                            .allowsHitTesting(false)
+                    }
                     .offset(y: vfOffsetY)
                     .contentShape(Rectangle())
                     .onTapGesture { location in
@@ -359,7 +396,8 @@ struct ContentView: View {
                 ZStack {
                     Rectangle()
                         .strokeBorder(
-                            Color.white.opacity(settings.displayMode == .fullScreenFill ? 0.35 : 0.18),
+                            ((settings.displayMode == .fullScreenFill || effScheme == .dark) ? Color.white : Color.black)
+                                .opacity(settings.displayMode == .fullScreenFill ? 0.35 : 0.18),
                             lineWidth: settings.displayMode == .fullScreenFill ? 1.0 : 0.7
                         )
 
@@ -450,16 +488,16 @@ struct ContentView: View {
                 HStack(spacing: 7) {
                     Text(hud.title)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(.primary.opacity(0.7))
                     Text(hud.value)
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundColor(.yellow)
+                        .foregroundColor(accent)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
                 .allowsHitTesting(false)
                 .transition(AnyTransition.opacity)
             } else if let toast = cam.toastMessage {
@@ -468,7 +506,7 @@ struct ContentView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(.ultraThinMaterial)
-                    .foregroundColor(.yellow)
+                    .foregroundColor(accent)
                     .clipShape(Capsule())
                     .transition(AnyTransition.opacity)
             }
@@ -496,15 +534,15 @@ struct ContentView: View {
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // 5. 五大光學參數毛玻璃列
-            if !isControlsHidden && !cam.isSystemCameraControlFullscreen {
+            // 5. 五大光學參數毛玻璃列（開啟濾鏡選單時暫時收起，讓出空間給濾鏡轉盤，取景區不會被往上擠壓）
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu {
                 proOpticalGlassStrip
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
             // 6. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
-            if !isControlsHidden && !cam.isRecordingVideo && !cam.isSystemCameraControlFullscreen {
+            if !isControlsHidden && !cam.isRecordingVideo && !cam.isSystemCameraControlFullscreen && !showFilterMenu {
                 modeAndFlipCameraRow
             }
 
@@ -534,12 +572,12 @@ struct ContentView: View {
 
                         Text(topPrimarySpecText)
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white)
+                            .foregroundColor(.primary)
                     }
 
                     Text("|")
                         .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.3))
+                        .foregroundColor(.primary.opacity(0.3))
 
                     Button {
                         fireTickHaptic()
@@ -547,33 +585,33 @@ struct ContentView: View {
                     } label: {
                         Text(String(format: "EV %+.1f", cam.evBias))
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(abs(cam.evBias) > 0.05 ? .yellow : .white.opacity(0.85))
+                            .foregroundColor(abs(cam.evBias) > 0.05 ? accent : .primary.opacity(0.85))
                     }
 
                     Text("|")
                         .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.3))
+                        .foregroundColor(.primary.opacity(0.3))
 
                     if cam.isPureDNGNoFilterLocked {
                         Text("RAW")
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.yellow.opacity(0.85))
+                            .foregroundColor(accent.opacity(0.85))
                     } else if let lut = cam.selectedLUT {
                         Text("\(cam.localizedLUTName(lut, lang: settings.language)) \(Int((cam.lutIntensity * 100).rounded()))%")
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.yellow)
+                            .foregroundColor(accent)
                             .lineLimit(1)
                     } else {
                         Text(settings.tr("原圖", "OFF"))
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.7))
+                            .foregroundColor(.primary.opacity(0.7))
                     }
 
                     if cam.isAEAFLocked {
                         Image(systemName: "lock")
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.yellow)
+                            .foregroundColor(accent)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -581,7 +619,7 @@ struct ContentView: View {
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
                 .overlay(
-                    Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                    Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
                 )
 
                 Spacer(minLength: 4)
@@ -599,10 +637,10 @@ struct ContentView: View {
                         .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .frame(width: 34, height: 34)
                         .background(.ultraThinMaterial)
-                        .foregroundColor(isControlsHidden ? .yellow : .white)
+                        .foregroundColor(isControlsHidden ? accent : .primary)
                         .clipShape(Circle())
                         .overlay(
-                            Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                            Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
                         )
                 }
 
@@ -617,10 +655,10 @@ struct ContentView: View {
                             .rotationEffect(.degrees(cam.uiRotationDegrees))
                             .frame(width: 34, height: 34)
                             .background(.ultraThinMaterial)
-                            .foregroundColor(.white)
+                            .foregroundColor(.primary)
                             .clipShape(Circle())
                             .overlay(
-                                Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                                Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
                             )
                     }
                 }
@@ -642,10 +680,10 @@ struct ContentView: View {
                         Image(systemName: "location")
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 9, weight: .medium))
-                            .foregroundColor(.yellow)
+                            .foregroundColor(accent)
                         Text(settings.liveLocationText)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.85))
+                            .foregroundColor(.primary.opacity(0.85))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
@@ -677,8 +715,8 @@ struct ContentView: View {
                     .font(.system(size: 11, weight: sel ? .heavy : .semibold, design: .monospaced))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(sel ? Color.yellow : Color.white.opacity(0.08))
-                    .foregroundColor(sel ? .black : .white.opacity(0.85))
+                    .background(sel ? Color.yellow : Color.primary.opacity(0.08))
+                    .foregroundColor(sel ? .black : .primary.opacity(0.85))
                     .clipShape(Capsule())
             }
         }
@@ -795,7 +833,7 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
         .overlay(
-            Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+            Capsule().stroke(Color.primary.opacity(0.22), lineWidth: 0.6)
         )
         .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
     }
@@ -815,7 +853,7 @@ struct ContentView: View {
                     ? Color.yellow
                     : (isHighlighted ? Color.yellow.opacity(0.24) : Color.clear)
             )
-            .foregroundColor(isLongPressScrubbingFocal ? .black : (isHighlighted ? .yellow : .white))
+            .foregroundColor(isLongPressScrubbingFocal ? .black : (isHighlighted ? accent : .primary))
             .clipShape(Capsule())
             .contentShape(Capsule())
             .onTapGesture {
@@ -885,7 +923,7 @@ struct ContentView: View {
                 ? Color.yellow
                 : (hasBias ? Color.yellow.opacity(0.24) : Color.clear)
         )
-        .foregroundColor(isScrubbingEVButton ? .black : (hasBias ? .yellow : .white))
+        .foregroundColor(isScrubbingEVButton ? .black : (hasBias ? accent : .primary))
         .clipShape(Capsule())
         .contentShape(Capsule())
         .onTapGesture {
@@ -939,12 +977,12 @@ struct ContentView: View {
                 if let sel = cam.selectedLUT {
                     Text(sel.subtitle ?? sel.name)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.yellow)
+                        .foregroundColor(accent)
                     Text("·")
-                        .foregroundColor(.white.opacity(0.3))
+                        .foregroundColor(.primary.opacity(0.3))
                     Text(settings.tr("左右滑選 · 長按上下調強度", "Swipe L/R · Hold U/D strength"))
                         .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.65))
+                        .foregroundColor(.primary.opacity(0.65))
                         .lineLimit(1)
                 } else {
                     Text(settings.tr(
@@ -952,7 +990,7 @@ struct ContentView: View {
                         "Infinite dial · Custom styles left of OFF (max \(LUTManager.maxCustomStyleCount))"
                     ))
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.white.opacity(0.7))
+                    .foregroundColor(.primary.opacity(0.7))
                     .lineLimit(1)
                 }
 
@@ -970,8 +1008,8 @@ struct ContentView: View {
                                 .symbolRenderingMode(.monochrome)
                                 .font(.system(size: 10, weight: .semibold))
                                 .padding(5)
-                                .background(Color.white.opacity(0.12))
-                                .foregroundColor(.yellow)
+                                .background(Color.primary.opacity(0.12))
+                                .foregroundColor(accent)
                                 .clipShape(Circle())
                         }
                     }
@@ -995,14 +1033,26 @@ struct ContentView: View {
                 }
 
                 Button {
+                    showLUTManagerSheet = true
+                } label: {
+                    Image(systemName: "eye.slash")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(5)
+                        .background(Color.primary.opacity(0.12))
+                        .foregroundColor(.primary.opacity(0.85))
+                        .clipShape(Circle())
+                }
+
+                Button {
                     showCubeFileImporter = true
                 } label: {
                     Text(".cube")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.12))
-                        .foregroundColor(.white.opacity(0.85))
+                        .background(Color.primary.opacity(0.12))
+                        .foregroundColor(.primary.opacity(0.85))
                         .clipShape(Capsule())
                 }
             }
@@ -1151,7 +1201,7 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+                .stroke(Color.primary.opacity(0.22), lineWidth: 0.6)
         )
         .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
     }
@@ -1170,8 +1220,8 @@ struct ContentView: View {
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                 }
                 .frame(width: 40, height: 38)
-                .background(Color.white.opacity(0.12))
-                .foregroundColor(.yellow)
+                .background(Color.primary.opacity(0.12))
+                .foregroundColor(accent)
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1192,7 +1242,7 @@ struct ContentView: View {
                 }
                 .frame(width: 40, height: 38)
                 .background(Color.yellow.opacity(0.14))
-                .foregroundColor(.yellow)
+                .foregroundColor(accent)
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1209,13 +1259,13 @@ struct ContentView: View {
         return VStack(spacing: 1) {
             Text(code)
                 .font(.system(size: 12, weight: .heavy, design: .monospaced))
-                .foregroundColor(isCenter ? .yellow : (isCustom ? .yellow.opacity(0.85) : .white))
+                .foregroundColor(isCenter ? accent : (isCustom ? accent.opacity(0.85) : .primary))
                 .lineLimit(1)
 
             if isCenter, entry != nil {
                 Text("\(Int((cam.lutIntensity * 100).rounded()))%")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(.primary.opacity(0.85))
             } else if isCustom {
                 Circle()
                     .fill(Color.yellow)
@@ -1264,7 +1314,7 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.2), lineWidth: 0.6)
+                .stroke(Color.primary.opacity(0.2), lineWidth: 0.6)
         )
     }
 
@@ -1284,18 +1334,18 @@ struct ContentView: View {
                         .font(.system(size: 7, weight: .heavy))
                         .padding(.horizontal, 2.5)
                         .background(isScrubbing ? Color.black.opacity(0.2) : Color.yellow.opacity(0.28))
-                        .foregroundColor(isScrubbing ? .black : .yellow)
+                        .foregroundColor(isScrubbing ? .black : accent)
                         .clipShape(RoundedRectangle(cornerRadius: 2.5))
                 }
             }
-            .foregroundColor(isScrubbing ? .black.opacity(0.8) : .white.opacity(isEnabled ? 0.65 : 0.32))
+            .foregroundColor(isScrubbing ? .black.opacity(0.8) : .primary.opacity(isEnabled ? 0.65 : 0.32))
 
             Text(value)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundColor(
                     isScrubbing
                         ? .black
-                        : (isEnabled ? (isManual ? .yellow : .white) : .white.opacity(0.32))
+                        : (isEnabled ? (isManual ? accent : .primary) : .primary.opacity(0.32))
                 )
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -1406,7 +1456,7 @@ struct ContentView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, isUISideways ? 10 : 6)
                             .background(selected ? (mode == .video ? Color.red : Color.yellow) : Color.clear)
-                            .foregroundColor(selected ? (mode == .video ? .white : .black) : .white.opacity(0.75))
+                            .foregroundColor(selected ? (mode == .video ? .white : .black) : .primary.opacity(0.75))
                             .clipShape(Capsule())
                     }
                 }
@@ -1415,7 +1465,7 @@ struct ContentView: View {
             .background(.ultraThinMaterial)
             .clipShape(Capsule())
             .overlay(
-                Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
             )
 
             Button {
@@ -1428,10 +1478,10 @@ struct ContentView: View {
                     .rotationEffect(.degrees(cam.uiRotationDegrees))
                     .frame(width: 32, height: 32)
                     .background(.ultraThinMaterial)
-                    .foregroundColor(cam.isUsingFrontCamera ? .yellow : .white)
+                    .foregroundColor(cam.isUsingFrontCamera ? accent : .primary)
                     .clipShape(Circle())
                     .overlay(
-                        Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                        Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
                     )
             }
             .disabled(!cam.hasFrontCamera)
@@ -1474,10 +1524,10 @@ struct ContentView: View {
                         .font(.system(size: 16, weight: .medium))
                         .frame(width: 46, height: 46)
                         .background(.ultraThinMaterial)
-                        .foregroundColor(.white)
+                        .foregroundColor(.primary)
                         .clipShape(Circle())
                         .overlay(
-                            Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                            Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
                         )
                 }
             }
@@ -1515,7 +1565,7 @@ struct ContentView: View {
                             .frame(width: 28, height: 28)
                     } else {
                         Circle()
-                            .fill(cam.isCapturing ? Color.gray : Color.white.opacity(0.92))
+                            .fill(cam.isCapturing ? Color.gray : Color.primary.opacity(0.92))
                             .frame(width: 60, height: 60)
                     }
                 }
@@ -1544,7 +1594,6 @@ struct ContentView: View {
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .lineLimit(1)
         }
-        .rotationEffect(.degrees(cam.uiRotationDegrees))
         .frame(width: 46, height: 46)
         .background {
             if isScrubbingLUTIntensity {
@@ -1558,11 +1607,11 @@ struct ContentView: View {
         .foregroundColor(
             isScrubbingLUTIntensity
                 ? .black
-                : (isDngLocked ? .white.opacity(0.45) : (isActive ? .yellow : .white))
+                : (isDngLocked ? .primary.opacity(0.45) : (isActive ? accent : .primary))
         )
         .clipShape(Circle())
         .overlay(
-            Circle().stroke(isActive ? Color.yellow.opacity(0.5) : Color.white.opacity(0.18), lineWidth: 0.7)
+            Circle().stroke(isActive ? Color.yellow.opacity(0.5) : Color.primary.opacity(0.18), lineWidth: 0.7)
         )
         .contentShape(Circle())
         .onTapGesture {
@@ -1615,8 +1664,9 @@ struct ContentView: View {
     }
 
     private var shutterRingColor: Color {
-        if cam.captureMode == .video { return .white }
-        return cam.saveFormat == .jpeg ? .white : .yellow
+        let base: Color = (effScheme == .dark) ? .white : .primary
+        if cam.captureMode == .video { return base }
+        return cam.saveFormat == .jpeg ? base : accent
     }
 
     // MARK: - 座標輔助
@@ -1701,6 +1751,7 @@ private struct GlassCapsuleItem: View {
     let isHighlighted: Bool
     let action: () -> Void
     @Environment(\.uiRotation) private var uiRotation
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button(action: action) {
@@ -1720,7 +1771,7 @@ private struct GlassCapsuleItem: View {
             .padding(.horizontal, 11)
             .padding(.vertical, abs(uiRotation) > 45 ? 12 : 7)
             .background(isHighlighted ? Color.yellow.opacity(0.24) : Color.clear)
-            .foregroundColor(isHighlighted ? .yellow : .white)
+            .foregroundColor(isHighlighted ? Color.zscAccent(colorScheme) : .primary)
             .clipShape(Capsule())
         }
     }
@@ -1807,7 +1858,7 @@ private struct LiveHistogramBadge: View {
                 ctx.fill(
                     fillPath,
                     with: .linearGradient(
-                        Gradient(colors: [Color.white.opacity(0.62), Color.white.opacity(0.14)]),
+                        Gradient(colors: [Color.primary.opacity(0.62), Color.primary.opacity(0.14)]),
                         startPoint: CGPoint(x: 0, y: 0),
                         endPoint: CGPoint(x: 0, y: size.height)
                     )
@@ -1820,7 +1871,7 @@ private struct LiveHistogramBadge: View {
                     if i == 0 { strokePath.move(to: CGPoint(x: x, y: y)) }
                     else { strokePath.addLine(to: CGPoint(x: x, y: y)) }
                 }
-                ctx.stroke(strokePath, with: .color(.white.opacity(0.88)), lineWidth: 1.0)
+                ctx.stroke(strokePath, with: .color(Color.primary.opacity(0.88)), lineWidth: 1.0)
             }
             .frame(width: 72, height: 24)
             .padding(.horizontal, 6)
@@ -1829,7 +1880,7 @@ private struct LiveHistogramBadge: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(hasClipping ? Color.red.opacity(0.7) : Color.white.opacity(0.18), lineWidth: 0.6)
+                    .stroke(hasClipping ? Color.red.opacity(0.7) : Color.primary.opacity(0.18), lineWidth: 0.6)
             )
 
             if hasClipping {

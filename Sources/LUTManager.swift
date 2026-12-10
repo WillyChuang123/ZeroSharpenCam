@@ -129,6 +129,17 @@ enum LUTManager {
         return dir
     }
 
+    // MARK: - 濾鏡清單：使用者隱藏的項目（只影響相機轉盤，不會刪除檔案，可隨時重新顯示）
+    private static let hiddenLUTIDsDefaultsKey = "zsc_hidden_lut_ids_v1"
+
+    static func loadHiddenLUTIDs() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: hiddenLUTIDsDefaultsKey) ?? [])
+    }
+
+    static func saveHiddenLUTIDs(_ ids: Set<String>) {
+        UserDefaults.standard.set(Array(ids).sorted(), forKey: hiddenLUTIDsDefaultsKey)
+    }
+
     static func loadCustomStyleMetas() -> [CustomStyleMeta] {
         guard let data = UserDefaults.standard.data(forKey: customMetaDefaultsKey),
               let decoded = try? JSONDecoder().decode([CustomStyleMeta].self, from: data) else {

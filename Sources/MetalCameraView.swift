@@ -16,8 +16,14 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
     nonisolated(unsafe) private var latestFrameBaseMM: CGFloat = 24.0
     nonisolated(unsafe) private var targetEquivalentMM: CGFloat = 24.0
     nonisolated(unsafe) private var targetPortraitRatio: CGFloat = 3.0 / 4.0
+    /// 固定取景框（直向 寬:高）。拍照時所有比例都放在這個固定框內置中顯示；nil 代表使用整個畫面（錄影）
+    nonisolated(unsafe) private var viewfinderBoxPortraitRatio: CGFloat? = 3.0 / 4.0
     nonisolated(unsafe) private var displayMode: ViewfinderDisplayMode = .cropFit
     nonisolated(unsafe) private var framelineModeEnabled: Bool = false
+    /// 切換實體鏡頭過渡期間，直接在影像內容上做模糊（不再模糊整個 View，避免影像邊緣被糊進黑邊造成外框忽大忽小）
+    nonisolated(unsafe) private var transitionBlurEnabled: Bool = false
+    /// 觀景窗外框以外（上下／左右留白）的底色：深色模式為黑，淺色模式為淺灰
+    nonisolated(unsafe) private var letterboxColor: CIColor = CIColor.black
     nonisolated(unsafe) weak var previewLayer: CALayer?
     nonisolated(unsafe) var onPreviewLayerReady: (@Sendable () -> Void)?
     weak var mtkView: MTKView?
@@ -37,9 +43,10 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         super.init()
     }
 
-    nonisolated func setTargetPortraitRatio(_ ratio: CGFloat) {
+    nonisolated func setTargetPortraitRatio(_ ratio: CGFloat, boxRatio: CGFloat? = 3.0 / 4.0) {
         frameLock.lock()
         targetPortraitRatio = ratio
+        viewfinderBoxPortraitRatio = boxRatio
         frameLock.unlock()
         Task { @MainActor [weak self] in
             self?.mtkView?.setNeedsDisplay()
@@ -60,6 +67,25 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         displayMode = mode
         frameLock.unlock()
         Task { @MainActor [weak self] in
+            self?.mtkView?.setNeedsDisplay()
+        }
+    }
+
+    nonisolated func setTransitionBlur(_ enabled: Bool) {
+        frameLock.lock()
+        transitionBlurEnabled = enabled
+        frameLock.unlock()
+        Task { @MainActor [weak self] in
+            self?.mtkView?.setNeedsDisplay()
+        }
+    }
+
+    nonisolated func setLetterboxColor(_ color: UIColor) {
+        frameLock.lock()
+        letterboxColor = CIColor(color: color)
+        frameLock.unlock()
+        Task { @MainActor [weak self] in
+            self?.mtkView?.backgroundColor = color
             self?.mtkView?.setNeedsDisplay()
         }
     }
@@ -92,8 +118,11 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         let frameBaseMM = latestFrameBaseMM
         let targetMM = targetEquivalentMM
         let ratio = targetPortraitRatio
+        let boxRatio = viewfinderBoxPortraitRatio
         let mode = displayMode
         let showFramelineFullField = framelineModeEnabled
+        let blurDuringTransition = transitionBlurEnabled
+        let backdrop = letterboxColor
         frameLock.unlock()
 
         guard let rawImage,
@@ -109,15 +138,35 @@ final class MetalCameraRenderer: NSObject, MTKViewDelegate, @unchecked Sendable 
         let effectiveZoom = showFramelineFullField
             ? 1.0
             : max(1.0, targetMM / max(10.0, frameBaseMM))
-        let zoomedImage = Self.centerZoomCrop(image: rawImage, zoomFactor: effectiveZoom, snapToIntegral: false)
-        let blackBG = CIImage(color: CIColor.black).cropped(to: CGRect(origin: .zero, size: drawableSize))
+        var zoomedImage = Self.centerZoomCrop(image: rawImage, zoomFactor: effectiveZoom, snapToIntegral: false)
+        if blurDuringTransition {
+            // 以邊緣延伸後再模糊並裁回原範圍：邊緣保持清晰銳利，外框尺寸不變
+            let ext = zoomedImage.extent
+            zoomedImage = zoomedImage
+                .clampedToExtent()
+                .applyingGaussianBlur(sigma: Double(ext.width) * 0.02)
+                .cropped(to: ext)
+        }
+        let blackBG = CIImage(color: backdrop).cropped(to: CGRect(origin: .zero, size: drawableSize))
         let composited: CIImage
 
         switch mode {
         case .cropFit:
             let cropped = Self.centerCrop(image: zoomedImage, portraitWidthToHeight: ratio, snapToIntegral: false)
             let ext = cropped.extent
-            let scale = min(drawableSize.width / ext.width, drawableSize.height / ext.height)
+            // 先算出固定取景框（置中），再把目前比例的影像等比縮放放進框內；切換比例時外框位置與大小不動
+            var boxW = drawableSize.width
+            var boxH = drawableSize.height
+            if let boxRatio, boxRatio > 0 {
+                if drawableSize.width / drawableSize.height > boxRatio {
+                    boxH = drawableSize.height
+                    boxW = boxH * boxRatio
+                } else {
+                    boxW = drawableSize.width
+                    boxH = boxW / boxRatio
+                }
+            }
+            let scale = min(boxW / ext.width, boxH / ext.height)
             let scaled = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let tx = (drawableSize.width - scaled.extent.width) / 2.0 - scaled.extent.origin.x
             let ty = (drawableSize.height - scaled.extent.height) / 2.0 - scaled.extent.origin.y

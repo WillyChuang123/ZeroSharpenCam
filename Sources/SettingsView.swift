@@ -8,15 +8,14 @@ struct SettingsView: View {
     @State private var showTutorialSheet = false
     @Environment(\.colorScheme) private var colorScheme
     /// 設定頁外觀：dark（預設，維持原本風格）/ light / system
-    @AppStorage("zsc_settings_appearance") private var appearanceRaw: String = "dark"
+    @State private var showLUTManagerSheet = false
+    /// 全 App 共用的外觀：dark（預設）/ light / system
+    @AppStorage(ZSCAppearance.storageKey) private var appearanceRaw: String = "dark"
 
-    private var preferredScheme: ColorScheme? {
-        switch appearanceRaw {
-        case "light": return .light
-        case "system": return nil
-        default: return .dark
-        }
-    }
+    private var preferredScheme: ColorScheme? { ZSCAppearance.scheme(for: appearanceRaw) }
+    /// 這個 view 自己套用 preferredColorScheme，所以強調色要用「實際生效」的外觀
+    private var effScheme: ColorScheme { ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme }
+
 
     var body: some View {
         NavigationStack {
@@ -36,7 +35,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    Picker(settings.tr("設定頁外觀", "Settings Appearance"), selection: $appearanceRaw) {
+                    Picker(settings.tr("App 外觀", "Appearance"), selection: $appearanceRaw) {
                         Text(settings.tr("深色", "Dark")).tag("dark")
                         Text(settings.tr("淺色", "Light")).tag("light")
                         Text(settings.tr("跟隨系統", "System")).tag("system")
@@ -46,8 +45,8 @@ struct SettingsView: View {
                     Text(settings.tr("語言 / Language", "Language / 語言"))
                 } footer: {
                     Text(settings.tr(
-                        "外觀只套用在設定頁；相機畫面與相片集維持深色，避免干擾取景。",
-                        "Appearance applies to Settings only. The camera and Gallery stay dark so they don't distract framing."
+                        "外觀會套用在相機、相片集與設定頁。預設為深色；「跟隨系統」會依 iPhone 的外觀自動切換。",
+                        "Applies to the camera, Gallery and Settings. Dark by default; System follows your iPhone's appearance."
                     ))
                 }
 
@@ -112,6 +111,24 @@ struct SettingsView: View {
                     Toggle(settings.tr("相片與影片寫入 GPS 座標", "Embed GPS Location"), isOn: $settings.embedLocationEXIF)
 
                     Toggle(settings.tr("觸覺震動回饋", "Haptic Feedback"), isOn: $settings.hapticsEnabled)
+
+                    Button {
+                        showLUTManagerSheet = true
+                    } label: {
+                        HStack {
+                            Text(settings.tr("濾鏡清單管理（隱藏不常用）", "Manage Filter List (Hide Unused)"))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if !cam.hiddenLUTIDs.isEmpty {
+                                Text(settings.tr("已隱藏 \(cam.hiddenLUTIDs.count)", "\(cam.hiddenLUTIDs.count) hidden"))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.secondary)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 } header: {
                     Text(settings.tr("基本相片設定", "Photo Settings"))
                 } footer: {
@@ -243,7 +260,7 @@ struct SettingsView: View {
                             Image(systemName: "book")
                                 .symbolRenderingMode(.monochrome)
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(Color.zscAccent(colorScheme))
+                                .foregroundColor(Color.zscAccent(effScheme))
                                 .frame(width: 26)
 
                             VStack(alignment: .leading, spacing: 2) {
@@ -284,7 +301,7 @@ struct SettingsView: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .foregroundColor(Color.zscAccent(colorScheme))
+                    .foregroundColor(Color.zscAccent(effScheme))
                 }
             }
             .onAppear {
@@ -293,15 +310,11 @@ struct SettingsView: View {
             .sheet(isPresented: $showTutorialSheet) {
                 TutorialGuideView(settings: settings)
             }
+            .sheet(isPresented: $showLUTManagerSheet) {
+                LUTListManagerView(cam: cam, settings: settings)
+            }
         }
         .preferredColorScheme(preferredScheme)
-    }
-}
-
-private extension Color {
-    /// 深色用亮黃；淺色背景上亮黃對比不足，改用較深的琥珀色
-    static func zscAccent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? .yellow : Color(red: 0.78, green: 0.52, blue: 0.0)
     }
 }
 
@@ -362,7 +375,7 @@ private struct ViewfinderModePicker: View {
             }
         }
         .pickerStyle(.menu)
-        .onChange(of: settings.displayMode) { newMode in
+        .onValueChange(of: settings.displayMode) { newMode in
             cam.renderer.setDisplayMode(newMode)
         }
     }

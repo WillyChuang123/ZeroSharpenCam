@@ -9,15 +9,12 @@ struct TutorialGuideView: View {
     @State private var copiedTag: String? = nil
     @Environment(\.colorScheme) private var colorScheme
     /// 與設定頁共用同一個外觀選項（dark / light / system）
-    @AppStorage("zsc_settings_appearance") private var appearanceRaw: String = "dark"
+    @AppStorage(ZSCAppearance.storageKey) private var appearanceRaw: String = "dark"
 
-    private var preferredScheme: ColorScheme? {
-        switch appearanceRaw {
-        case "light": return .light
-        case "system": return nil
-        default: return .dark
-        }
-    }
+    private var preferredScheme: ColorScheme? { ZSCAppearance.scheme(for: appearanceRaw) }
+    /// 這個 view 自己套用 preferredColorScheme，所以強調色要用「實際生效」的外觀
+    private var effScheme: ColorScheme { ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme }
+
 
     var body: some View {
         NavigationStack {
@@ -49,7 +46,7 @@ struct TutorialGuideView: View {
                         dismiss()
                     }
                     .fontWeight(.bold)
-                    .foregroundColor(Color.tutorialAccent(colorScheme))
+                    .foregroundColor(Color.zscAccent(effScheme))
                 }
             }
         }
@@ -64,7 +61,7 @@ struct TutorialGuideView: View {
                 title: settings.tr("1. 如何確認拍到 RAW？", "1. How to Confirm a RAW Shot"),
                 bullets: [
                     settings.tr(
-                        "點選下方快捷毛玻璃列的格式按鈕切換「JPG / DNG / R+J」。當選為 DNG 或 R+J 時，快門外圈會變為琥珀金色，存進 iOS 原生相簿後左上角會直接顯示「RAW」標章。",
+                        "點選下方快捷格式按鈕切換「JPG / DNG / R+J」。當選為 DNG 或 R+J 時，快門外圈會變為金色，存進 iOS 原生相簿後左上角會直接顯示「RAW」標章。",
                         "Tap the format button in the lower control bar to cycle JPG / DNG / R+J. In DNG or R+J mode, the shutter ring turns gold and iOS Photos displays an official RAW badge."
                     ),
                     settings.tr(
@@ -188,7 +185,7 @@ struct TutorialGuideView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "link.circle.fill")
-                        .foregroundColor(Color.tutorialAccent(colorScheme))
+                        .foregroundColor(Color.zscAccent(effScheme))
                     Text(settings.tr("進階捷徑網址 (直達拍照或錄影模式)", "Direct Mode URL Schemes"))
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.primary)
@@ -244,7 +241,7 @@ struct TutorialGuideView: View {
                     .foregroundColor(.secondary)
                 Text(scheme)
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color.tutorialAccent(colorScheme))
+                    .foregroundColor(Color.zscAccent(effScheme))
             }
             Spacer()
             Button {
@@ -270,13 +267,6 @@ struct TutorialGuideView: View {
     }
 }
 
-private extension Color {
-    /// 深色用亮黃；淺色背景改用較深的琥珀色以維持對比
-    static func tutorialAccent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? .yellow : Color(red: 0.78, green: 0.52, blue: 0.0)
-    }
-}
-
 private struct GuideCard: View {
     @Environment(\.colorScheme) private var colorScheme
     let icon: String
@@ -288,7 +278,7 @@ private struct GuideCard: View {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(Color.tutorialAccent(colorScheme))
+                    .foregroundColor(Color.zscAccent(colorScheme))
                 Text(title)
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(.primary)
@@ -297,7 +287,7 @@ private struct GuideCard: View {
             ForEach(bullets, id: \.self) { text in
                 HStack(alignment: .top, spacing: 6) {
                     Text("•")
-                        .foregroundColor(Color.tutorialAccent(colorScheme))
+                        .foregroundColor(Color.zscAccent(colorScheme))
                     Text(text)
                         .font(.system(size: 12))
                         .foregroundColor(.primary.opacity(0.82))

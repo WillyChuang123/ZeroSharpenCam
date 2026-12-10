@@ -253,7 +253,9 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var shortSensorSpec = "RAW 12MP"
     @Published var supportsPureBayerRaw = true
     @Published var isSimulatorMode = false
-    @Published var isTransitioningLens = false
+    @Published var isTransitioningLens = false {
+        didSet { renderer.setTransitionBlur(isTransitioningLens) }
+    }
 
     // MARK: - 即時亮度直方圖、電子水平儀與橫向 UI 自動旋轉
     @Published var histogramBins: [Float] = Array(repeating: 0.06, count: 32)
@@ -267,7 +269,11 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var saveFormat: PhotoSaveFormat = .jpeg
     @Published var aspectRatio: PhotoAspectRatio = .fourThree {
         didSet {
-            renderer.setTargetPortraitRatio(aspectRatio.portraitWidthToHeight)
+            if captureMode == .video {
+                renderer.setTargetPortraitRatio(9.0 / 16.0, boxRatio: nil)
+            } else {
+                renderer.setTargetPortraitRatio(aspectRatio.portraitWidthToHeight)
+            }
             persistCurrentCameraStateIfEnabled()
         }
     }
@@ -295,6 +301,40 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: - LUT 濾鏡與強度（純 DNG 模式下自動鎖定無濾鏡原圖，切回 JPG / R+J 自動恢復）
     @Published var availableLUTs: [LUTItem] = []
+    /// 使用者在「濾鏡清單管理」中隱藏的項目 id（只是不顯示在相機轉盤，檔案不會被刪除）
+    @Published var hiddenLUTIDs: Set<String> = LUTManager.loadHiddenLUTIDs()
+
+    /// 相機轉盤實際顯示的濾鏡；目前正在使用的濾鏡即使被隱藏也會保留，避免轉盤索引錯亂
+    var visibleLUTs: [LUTItem] {
+        availableLUTs.filter { !hiddenLUTIDs.contains($0.id) || $0.id == selectedLUT?.id }
+    }
+
+    func setLUTHidden(_ item: LUTItem, hidden: Bool) {
+        if hidden {
+            hiddenLUTIDs.insert(item.id)
+            if selectedLUT?.id == item.id { selectedLUT = nil }
+        } else {
+            hiddenLUTIDs.remove(item.id)
+        }
+        LUTManager.saveHiddenLUTIDs(hiddenLUTIDs)
+    }
+
+    func setLUTsHidden(_ items: [LUTItem], hidden: Bool) {
+        for item in items {
+            if hidden {
+                hiddenLUTIDs.insert(item.id)
+                if selectedLUT?.id == item.id { selectedLUT = nil }
+            } else {
+                hiddenLUTIDs.remove(item.id)
+            }
+        }
+        LUTManager.saveHiddenLUTIDs(hiddenLUTIDs)
+    }
+
+    func showAllLUTs() {
+        hiddenLUTIDs.removeAll()
+        LUTManager.saveHiddenLUTIDs(hiddenLUTIDs)
+    }
     @Published var selectedLUT: LUTItem? = nil {
         didSet {
             syncPreviewLUT()
@@ -458,7 +498,7 @@ final class CameraEngine: NSObject, ObservableObject {
         captureMode = mode
 
         if mode == .video {
-            renderer.setTargetPortraitRatio(9.0 / 16.0)
+            renderer.setTargetPortraitRatio(9.0 / 16.0, boxRatio: nil)
             syncDNGFilterLockState(lang: lang, showHint: false)
             if activeRecordAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 Task { @MainActor [weak self] in

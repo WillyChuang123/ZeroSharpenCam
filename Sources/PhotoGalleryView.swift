@@ -35,6 +35,12 @@ enum GalleryFilterOption: String, CaseIterable, Identifiable {
 }
 
 struct PhotoGalleryView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    /// 全 App 共用外觀（dark 預設 / light / system）
+    @AppStorage(ZSCAppearance.storageKey) private var appearanceRaw: String = "dark"
+    private var effScheme: ColorScheme { ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme }
+    private var accent: Color { Color.zscAccent(effScheme) }
+
     @ObservedObject var cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
     var onUserClose: (() -> Void)? = nil
@@ -65,7 +71,7 @@ struct PhotoGalleryView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottom) {
-                Color.black.ignoresSafeArea()
+                Color(.systemBackground).ignoresSafeArea()
 
                 VStack(spacing: 8) {
                     // 1. 快速篩選膠囊列 (全部 / RAW / JPG / 匯入照片)
@@ -134,13 +140,13 @@ struct PhotoGalleryView: View {
                                 selectedIDs = Set(filteredItems.map(\.id))
                             }
                         }
-                        .foregroundColor(.yellow)
+                        .foregroundColor(accent)
                     } else {
                         Button(settings.tr("返回相機", "Camera")) {
                             onUserClose?()
                             dismiss()
                         }
-                        .foregroundColor(.white)
+                        .foregroundColor(.primary)
                     }
                 }
 
@@ -158,7 +164,7 @@ struct PhotoGalleryView: View {
                             }
                         }
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(isSelectionMode ? .yellow : .white)
+                        .foregroundColor(isSelectionMode ? accent : .primary)
                         .fixedSize()
                         .frame(width: isEmptyGallery ? 0 : nil)
                         .clipped()
@@ -183,6 +189,7 @@ struct PhotoGalleryView: View {
                         cam: cam,
                         settings: settings
                     )
+                    .preferredColorScheme(.dark)
                 }
             }
             .photosPicker(
@@ -245,7 +252,7 @@ struct PhotoGalleryView: View {
                 ))
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ZSCAppearance.scheme(for: appearanceRaw))
     }
 
     // MARK: - 快速篩選列
@@ -267,13 +274,13 @@ struct PhotoGalleryView: View {
                                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(isSel ? Color.black.opacity(0.18) : Color.white.opacity(0.14))
+                                .background(isSel ? Color.black.opacity(0.18) : Color.primary.opacity(0.14))
                                 .clipShape(Capsule())
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(isSel ? Color.yellow : Color.white.opacity(0.1))
-                        .foregroundColor(isSel ? .black : .white)
+                        .background(isSel ? Color.yellow : Color.primary.opacity(0.1))
+                        .foregroundColor(isSel ? .black : .primary)
                         .clipShape(Capsule())
                     }
                 }
@@ -286,14 +293,14 @@ struct PhotoGalleryView: View {
             Image(systemName: "externaldrive.badge.checkmark")
                 .symbolRenderingMode(.monochrome)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.yellow)
+                .foregroundColor(accent)
 
             Text(settings.tr(
                 "允許相簿存取，重開 App 後仍能看到拍過的照片（不會多佔空間）",
                 "Allow Photo access to keep your shots after restarting (no extra storage)."
             ))
             .font(.system(size: 10.5))
-            .foregroundColor(.white.opacity(0.86))
+            .foregroundColor(.primary.opacity(0.86))
             .lineLimit(2)
 
             Spacer(minLength: 4)
@@ -319,7 +326,7 @@ struct PhotoGalleryView: View {
             }
         }
         .padding(10)
-        .background(Color.white.opacity(0.08))
+        .background(Color.primary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
@@ -341,8 +348,8 @@ struct PhotoGalleryView: View {
                 .font(.system(size: 13))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
-                .background(selectedIDs.isEmpty ? Color.white.opacity(0.12) : Color.yellow)
-                .foregroundColor(selectedIDs.isEmpty ? .gray : .black)
+                .background(selectedIDs.isEmpty ? Color.primary.opacity(0.12) : Color.yellow)
+                .foregroundColor(selectedIDs.isEmpty ? .secondary : .black)
                 .clipShape(Capsule())
             }
             .disabled(selectedIDs.isEmpty || isPreparingBatchShare)
@@ -359,8 +366,8 @@ struct PhotoGalleryView: View {
                 .font(.system(size: 13))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
-                .background(selectedIDs.isEmpty ? Color.white.opacity(0.12) : Color.red.opacity(0.24))
-                .foregroundColor(selectedIDs.isEmpty ? .gray : .red)
+                .background(selectedIDs.isEmpty ? Color.primary.opacity(0.12) : Color.red.opacity(0.24))
+                .foregroundColor(selectedIDs.isEmpty ? .secondary : .red)
                 .clipShape(Capsule())
             }
             .disabled(selectedIDs.isEmpty)
@@ -368,7 +375,7 @@ struct PhotoGalleryView: View {
         .padding(8)
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.6))
+        .overlay(Capsule().stroke(Color.primary.opacity(0.2), lineWidth: 0.6))
     }
 
     private func toggleSelection(_ id: UUID) {
@@ -419,7 +426,7 @@ struct PhotoGalleryView: View {
                     Text(settings.tr("加入", "Add"))
                 }
                 .font(.system(size: 13, weight: .bold))
-                .foregroundColor(.yellow)
+                .foregroundColor(accent)
             }
 
         case .notDetermined:
@@ -436,7 +443,7 @@ struct PhotoGalleryView: View {
                     Text(settings.tr("授權", "Allow"))
                 }
                 .font(.system(size: 12, weight: .bold))
-                .foregroundColor(.yellow)
+                .foregroundColor(accent)
             }
 
         case .denied:
@@ -446,7 +453,7 @@ struct PhotoGalleryView: View {
                 Image(systemName: "plus")
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.gray)
+                    .foregroundColor(.secondary)
             }
         }
     }
@@ -456,7 +463,7 @@ struct PhotoGalleryView: View {
             Image(systemName: "photo.on.rectangle")
                 .symbolRenderingMode(.monochrome)
                 .font(.system(size: 38, weight: .light))
-                .foregroundColor(.white.opacity(0.42))
+                .foregroundColor(.primary.opacity(0.42))
 
             Text(
                 selectedFilter == .all
@@ -464,14 +471,14 @@ struct PhotoGalleryView: View {
                     : settings.tr("此分類尚無相片", "No Photos in This Filter")
             )
             .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(.white.opacity(0.85))
+            .foregroundColor(.primary.opacity(0.85))
 
             Text(settings.tr(
                 "照片只存在系統相簿，App 直接讀取，不會多佔一份空間。",
                 "Photos are stored only in iOS Photos and read from there, so no extra space is used."
             ))
             .font(.system(size: 11.5))
-            .foregroundColor(.gray)
+            .foregroundColor(.secondary)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 36)
         }
