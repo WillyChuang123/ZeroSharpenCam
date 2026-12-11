@@ -95,7 +95,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            (effScheme == .dark ? Color.black : Color(.systemGroupedBackground)).ignoresSafeArea()
+            (effScheme == .dark ? Color.black : ZSCPalette.paper).ignoresSafeArea()
 
             // 底層 1：固定全螢幕觀景窗 (任何選單或按鈕開關皆絕不改變影像大小)
             fixedViewfinderLayer
@@ -105,8 +105,14 @@ struct ContentView: View {
             floatingGlassOverlay
                 .environment(\.uiRotation, cam.uiRotationDegrees)
         }
-        .preferredColorScheme(ZSCAppearance.scheme(for: appearanceRaw))
-        .onAppear { applyViewfinderBackdrop() }
+        // 改用視窗層級的外觀覆寫：已開啟的設定頁、相簿等 sheet 也會立即跟著切換
+        .onAppear {
+            ZSCAppearance.applyWindowStyle(appearanceRaw)
+            applyViewfinderBackdrop()
+        }
+        .onValueChange(of: appearanceRaw) { raw in
+            ZSCAppearance.applyWindowStyle(raw)
+        }
         .onValueChange(of: effScheme) { _ in applyViewfinderBackdrop() }
         .onAppear {
             cam.reloadLUTCatalog(lang: settings.language)
@@ -285,7 +291,7 @@ struct ContentView: View {
     private func applyViewfinderBackdrop() {
         let color: UIColor = (effScheme == .dark)
             ? .black
-            : UIColor(red: 0.949, green: 0.949, blue: 0.969, alpha: 1.0)
+            : ZSCPalette.cameraLightBackdrop
         cam.renderer.setLetterboxColor(color)
     }
 
@@ -1142,7 +1148,7 @@ struct ContentView: View {
                 Button {
                     showLUTManagerSheet = true
                 } label: {
-                    Image(systemName: "eye.slash")
+                    Image(systemName: "film")
                         .symbolRenderingMode(.monochrome)
                         .font(.system(size: 10, weight: .semibold))
                         .rotationEffect(.degrees(cam.uiRotationDegrees))

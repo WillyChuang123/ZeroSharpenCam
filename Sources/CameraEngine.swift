@@ -1696,6 +1696,47 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// 以已產生好的 .cube 文字建立自訂風格（配對校準使用）。成功回傳新建立的濾鏡並直接套用。
+    @discardableResult
+    func addCustomStyleFromCubeContent(_ cube: String, customName: String?, lang: AppLanguage) -> LUTItem? {
+        do {
+            let result = try LUTManager.addCustomStyleFromCubeContent(
+                cube,
+                customName: customName,
+                allowOverwriteOldest: true,
+                lang: lang
+            )
+            let created = result.item
+            availableLUTs = LUTManager.loadAllLUTs(lang: lang)
+            let resolved = availableLUTs.first(where: { $0.id == created.id }) ?? created
+            if isPureDNGNoFilterLocked {
+                stashedLUTBeforeDNG = resolved
+            } else {
+                selectedLUT = resolved
+                lutIntensity = 1.0
+                syncPreviewLUT()
+            }
+            let maxSlots = LUTManager.maxCustomStyleCount
+            if let overwritten = result.overwrittenName {
+                showToast(
+                    lang == .zhHant
+                        ? "✓ 已覆蓋最舊 [\(overwritten)] → 新增 [\(resolved.name)] (\(customStyleCount)/\(maxSlots))"
+                        : "✓ Overwrote [\(overwritten)] → [\(resolved.name)] (\(customStyleCount)/\(maxSlots))"
+                )
+            } else {
+                showToast(
+                    lang == .zhHant
+                        ? "✓ 已新增 [\(resolved.name)] (\(customStyleCount)/\(maxSlots))"
+                        : "✓ Added [\(resolved.name)] (\(customStyleCount)/\(maxSlots))"
+                )
+            }
+            return resolved
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
     func renameCustomStyle(_ item: LUTItem, newName: String, lang: AppLanguage) {
         LUTManager.renameCustomStyle(item, newName: newName)
         reloadLUTCatalog(lang: lang)

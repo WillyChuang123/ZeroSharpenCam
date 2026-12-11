@@ -293,6 +293,8 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(ZSCPalette.background(effScheme).ignoresSafeArea())
             .navigationTitle(settings.tr("相機設定", "Settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -314,7 +316,10 @@ struct SettingsView: View {
                 LUTListManagerView(cam: cam, settings: settings)
             }
         }
-        .preferredColorScheme(preferredScheme)
+        .onValueChange(of: appearanceRaw) { raw in
+            // 立即套用到所有視窗，設定頁本身也會同步更新
+            ZSCAppearance.applyWindowStyle(raw)
+        }
     }
 }
 

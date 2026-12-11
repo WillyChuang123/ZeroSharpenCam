@@ -71,7 +71,7 @@ struct PhotoGalleryView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottom) {
-                Color(.systemBackground).ignoresSafeArea()
+                ZSCPalette.background(effScheme).ignoresSafeArea()
 
                 VStack(spacing: 8) {
                     // 1. 快速篩選膠囊列 (全部 / RAW / JPG / 匯入照片)
@@ -252,7 +252,6 @@ struct PhotoGalleryView: View {
                 ))
             }
         }
-        .preferredColorScheme(ZSCAppearance.scheme(for: appearanceRaw))
     }
 
     // MARK: - 快速篩選列
@@ -557,6 +556,7 @@ private struct GalleryPagerZoomView: View {
     @State private var highResCache: [UUID: UIImage] = [:]
     @State private var showOverlayChrome = true
     @State private var showInfoSheet = false
+    @State private var frameExportItem: CapturedPhotoSummary? = nil
     @State private var showDeleteDialog = false
     @State private var editorPayload: EditorLaunchPayload? = nil
     @State private var sharePayload: ShareSheetPayload? = nil
@@ -641,6 +641,9 @@ private struct GalleryPagerZoomView: View {
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white.opacity(0.75))
             }
+        }
+        .sheet(item: $frameExportItem) { exportItem in
+            FrameExportView(item: exportItem, cam: cam, settings: settings)
         }
         .sheet(isPresented: $showInfoSheet) {
             if let active = currentItem {
@@ -734,6 +737,24 @@ private struct GalleryPagerZoomView: View {
                     .background(Color.yellow)
                     .foregroundColor(.black)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+
+            // 邊框匯出：加上黑／白邊框與相機資訊、曝光參數、濾鏡、時間、位置，另存到相簿
+            if !item.isVideo {
+                Button {
+                    frameExportItem = item
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "photo.artframe")
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(settings.tr("邊框", "Frame"))
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .foregroundColor(.white)
                 }
             }
 

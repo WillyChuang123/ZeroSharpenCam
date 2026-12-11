@@ -1,12 +1,19 @@
 import SwiftUI
+import PhotosUI
 
 /// 濾鏡清單管理：關閉的濾鏡不會出現在相機轉盤，檔案與設定都保留，隨時可以重新打開。
+/// 也可以在這裡新增自訂濾鏡（單張提取 / 配對校準）。
 struct LUTListManagerView: View {
     @ObservedObject var cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(ZSCAppearance.storageKey) private var appearanceRaw: String = "dark"
+
+    @State private var singlePickerItem: PhotosPickerItem? = nil
+    @State private var showWizard = false
+
+    private var effScheme: ColorScheme { ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme }
 
     private struct LUTGroup: Identifiable {
         let id: String
@@ -29,6 +36,8 @@ struct LUTListManagerView: View {
     var body: some View {
         NavigationStack {
             List {
+                addSection
+
                 ForEach(groups) { group in
                     Section {
                         ForEach(group.items) { item in
@@ -61,7 +70,9 @@ struct LUTListManagerView: View {
                         }
                     }
                 }
-            } 
+            }
+            .scrollContentBackground(.hidden)
+            .background(ZSCPalette.background(effScheme).ignoresSafeArea())
             .navigationTitle(settings.tr("濾鏡清單", "Filter List"))
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom) {
@@ -87,10 +98,72 @@ struct LUTListManagerView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(settings.tr("完成", "Done")) { dismiss() }
                         .fontWeight(.semibold)
-                        .foregroundColor(Color.zscAccent(ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme))
+                        .foregroundColor(Color.zscAccent(effScheme))
+                }
+            }
+            .sheet(isPresented: $showWizard) {
+                StyleMatchWizardView(cam: cam, settings: settings)
+            }
+            .onValueChange(of: singlePickerItem) { newItem in
+                guard let newItem else { return }
+                let lang = settings.language
+                Task { @MainActor in
+                    if let data = try? await newItem.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data) {
+                        cam.addCustomStyle(image, customName: nil, allowOverwriteOldest: true, lang: lang)
+                    }
+                    singlePickerItem = nil
                 }
             }
         }
-        .preferredColorScheme(ZSCAppearance.scheme(for: appearanceRaw))
+    }
+
+    // MARK: - 新增濾鏡
+
+    private var addSection: some View {
+        Section {
+            PhotosPicker(selection: $singlePickerItem, matching: .images) {
+                HStack(spacing: 10) {
+                    Image(systemName: "photo")
+                        .frame(width: 22)
+                        .foregroundColor(Color.zscAccent(effScheme))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(settings.tr("從單張相片提取風格", "Extract from One Photo"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text(settings.tr("快速估算色調與色偏，不保證與原濾鏡一致", "Quick estimate of tone & tint; not an exact copy"))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            Button {
+                showWizard = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "scope")
+                        .frame(width: 22)
+                        .foregroundColor(Color.zscAccent(effScheme))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(settings.tr("配對校準（精準匹配其他 App 的濾鏡）", "Match a Filter (accurate)"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text(settings.tr("用「原圖」與「套用濾鏡後」兩張照片回歸計算", "Uses an original + filtered pair of the same scene"))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+        } header: {
+            Text(settings.tr(
+                "新增濾鏡 · 自訂 \(cam.customStyleCount)/\(LUTManager.maxCustomStyleCount)",
+                "Add Filter · Custom \(cam.customStyleCount)/\(LUTManager.maxCustomStyleCount)"
+            ))
+        }
     }
 }

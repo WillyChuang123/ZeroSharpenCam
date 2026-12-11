@@ -112,6 +112,9 @@ struct LUTItem: Identifiable, Hashable, Sendable {
 
 enum LUTManager {
     static let maxCustomStyleCount = 5
+
+    /// 保留的基礎濾鏡（7 款）：ETERNA 電影感、Classic Chrome、Classic Neg、Velvia、Astia、ACROS 黑白、理光 Positive Film
+    static let baseLUTKeepCodes: Set<String> = ["ETN", "FCC", "FCN", "VEL", "AST", "ACR", "RGP"]
     private static let maxAllowedCubeFileBytes = 12 * 1024 * 1024
     private static let maxAllowedCubeDimension = 65
     private static let customMetaDefaultsKey = "zsc_custom_styles_meta_v2"
@@ -228,6 +231,10 @@ enum LUTManager {
         // 4. 系統 CoreImage 經典濾鏡 (3 字母代號：CHR / FDE / INS / PRC / TRF / NOR / TNL)
         items.append(contentsOf: buildSystemPhotoFilterLUTs(lang: lang))
 
+        // 基礎濾鏡只保留精選的 7 款（加上最多 5 組自訂風格＝12 組），其餘不顯示。
+        // 想增減請修改 `baseLUTKeepCodes`（以 3 字母代號比對）；系統 CoreImage 濾鏡已不再列出。
+        items = items.filter { $0.sourceKind == .builtIn && baseLUTKeepCodes.contains($0.name.uppercased()) }
+
         let metas = loadCustomStyleMetas()
         let customFilenames = Set(metas.map(\.filename))
 
@@ -288,6 +295,30 @@ enum LUTManager {
         allowOverwriteOldest: Bool = true,
         lang: AppLanguage
     ) throws -> (item: LUTItem, overwrittenName: String?) {
+        if loadCustomStyleMetas().count >= maxCustomStyleCount && !allowOverwriteOldest {
+            throw NSError(domain: "LUTManager", code: -20, userInfo: [
+                NSLocalizedDescriptionKey: lang == .zhHant
+                    ? "自訂風格最多儲存 \(maxCustomStyleCount) 組（可選取風格點選垃圾桶刪除）"
+                    : "Maximum \(maxCustomStyleCount) custom styles reached"
+            ])
+        }
+
+        let cubeContent = try StyleFitter.extractSingleStyleCube(from: cgImage, lang: lang)
+        return try addCustomStyleFromCubeContent(
+            cubeContent,
+            customName: customName,
+            allowOverwriteOldest: allowOverwriteOldest,
+            lang: lang
+        )
+    }
+
+    /// 以「已經產生好的 .cube 文字」建立自訂風格（單張提取、配對校準共用）
+    static func addCustomStyleFromCubeContent(
+        _ cubeContent: String,
+        customName: String?,
+        allowOverwriteOldest: Bool = true,
+        lang: AppLanguage
+    ) throws -> (item: LUTItem, overwrittenName: String?) {
         var metas = loadCustomStyleMetas()
         if metas.count >= maxCustomStyleCount && !allowOverwriteOldest {
             throw NSError(domain: "LUTManager", code: -20, userInfo: [
@@ -297,7 +328,6 @@ enum LUTManager {
             ])
         }
 
-        let cubeContent = try generateOklabCubeString(from: cgImage)
         let filename = "custom_\(Int(Date().timeIntervalSince1970 * 1000)).cube"
         let destURL = userLUTDirectory.appendingPathComponent(filename)
 
@@ -401,7 +431,7 @@ enum LUTManager {
         }
     }
 
-    private static func generateOklabCubeString(from cgImage: CGImage) throws -> String {
+    private static func generatelabCubeString(from cgImage: CGImage) throws -> String {
         let sampleSize = 96
         var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -430,7 +460,7 @@ enum LUTManager {
             let r = Float(pixels[i * 4]) / 255.0
             let g = Float(pixels[i * 4 + 1]) / 255.0
             let b = Float(pixels[i * 4 + 2]) / 255.0
-            let lab = rgbToOklab(r: r, g: g, b: b)
+            let lab = rgbTolab(r: r, g: g, b: b)
 
             sumL += lab.L
             sumL2 += lab.L * lab.L
@@ -484,7 +514,7 @@ enum LUTManager {
                 let g = Float(gi) / denom
                 for ri in 0..<dim {
                     let r = Float(ri) / denom
-                    var lab = rgbToOklab(r: r, g: g, b: b)
+                    var lab = rgbTolab(r: r, g: g, b: b)
 
                     let centeredL = (lab.L - 0.5) * contrastScale + 0.5 + blackLift * (1.0 - lab.L)
                     lab.L = clamp(centeredL, 0.0, 1.0)
@@ -501,7 +531,7 @@ enum LUTManager {
                     lab.a = lab.a * satScale + shiftA * rolloff
                     lab.b = lab.b * satScale + shiftB * rolloff
 
-                    let outRGB = oklabToRGB(L: lab.L, a: lab.a, b: lab.b)
+                    let outRGB = labToRGB(L: lab.L, a: lab.a, b: lab.b)
                     cubeLines.append(String(format: "%.5f %.5f %.5f", outRGB.r, outRGB.g, outRGB.b))
                 }
             }
@@ -864,7 +894,7 @@ enum LUTManager {
         return v <= 0.0031308 ? (12.92 * v) : (1.055 * powf(v, 1.0 / 2.4) - 0.055)
     }
 
-    private static func rgbToOklab(r: Float, g: Float, b: Float) -> (L: Float, a: Float, b: Float) {
+    private static func rgbTolab(r: Float, g: Float, b: Float) -> (L: Float, a: Float, b: Float) {
         let lr = srgbToLinear(r)
         let lg = srgbToLinear(g)
         let lb = srgbToLinear(b)
@@ -880,7 +910,7 @@ enum LUTManager {
         )
     }
 
-    private static func oklabToRGB(L: Float, a: Float, b: Float) -> (r: Float, g: Float, b: Float) {
+    private static func labToRGB(L: Float, a: Float, b: Float) -> (r: Float, g: Float, b: Float) {
         let l_ = L + 0.3963377774 * a + 0.2158037573 * b
         let m_ = L - 0.1055613458 * a - 0.0638541728 * b
         let s_ = L - 0.0894841775 * a - 1.2914855480 * b

@@ -37,7 +37,7 @@ struct TutorialGuideView: View {
                     }
                 }
             }
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .background(ZSCPalette.background(effScheme).ignoresSafeArea())
             .navigationTitle(settings.tr("使用教學與捷徑", "Guide & Shortcuts"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -50,7 +50,6 @@ struct TutorialGuideView: View {
                 }
             }
         }
-        .preferredColorScheme(preferredScheme)
     }
 
     // MARK: - 分頁 1：手勢與純 Bayer RAW 驗證教學
@@ -228,7 +227,7 @@ struct TutorialGuideView: View {
                 .padding(.top, 4)
             }
             .padding(15)
-            .background(Color(.secondarySystemGroupedBackground))
+            .background(ZSCPalette.surface(effScheme))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
@@ -297,7 +296,7 @@ private struct GuideCard: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
+        .background(ZSCPalette.surface(colorScheme))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
