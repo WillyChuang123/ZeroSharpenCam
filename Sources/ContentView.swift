@@ -30,17 +30,20 @@ struct ContentView: View {
     /// 這個 view 自己套用 preferredColorScheme，所以要用「實際生效」的外觀而不是環境值
     private var effScheme: ColorScheme { ZSCAppearance.scheme(for: appearanceRaw) ?? colorScheme }
     private var accent: Color { Color.zscAccent(effScheme) }
+
     // 長按上下／左右滑動微調狀態
     @State private var scrubbingManualParam: ManualParameter? = nil
     @State private var manualDragAnchor: Double? = nil
     @State private var isScrubbingLUTIntensity = false
     @State private var lutDragAnchor: Float? = nil
-    // LUT 圓鈕長按後的方向鎖定：上下＝強度、左右＝快速切換濾鏡（皆採螢幕座標，與其他操作列邏輯一致）
+
     /// 控制列頁面：0＝快捷功能列（焦段/EV/比例/格式…）、1＝光學參數列（光圈/快門/ISO/白平衡/對焦）。
     /// 一次只顯示一排，騰出空間給取景區；記住上次的選擇。
     @AppStorage("zsc_control_bar_page") private var controlBarPage: Int = 0
     /// 長按切換鈕：只隱藏「快捷功能列＋光學參數列」，其餘按鈕（模式切換、快門列等）維持顯示
     @State private var barsHidden = false
+
+    // LUT 圓鈕長按後的方向鎖定：上下＝強度、左右＝快速切換濾鏡
     @State private var lutSwipeAxisHorizontal: Bool? = nil
     @State private var lutSwipeStartIdx: Int? = nil
     @State private var lutSwipeConsumed: Int = 0
@@ -299,10 +302,8 @@ struct ContentView: View {
                 ? (9.0 / 16.0)
                 : cam.aspectRatio.portraitWidthToHeight
             let vfOffsetY: CGFloat = (settings.displayMode == .cropFit && cam.captureMode == .photo) ? -44.0 : 0.0
-            // 固定取景框：拍照時一律先取 3:4 直向框（置中），各種比例（4:3 / 3:2 / 16:9 / 1:1）都放在這個框內，
-            // 切換比例時外框位置與大小不會跳動；錄影則使用整個畫面。需與 MetalCameraRenderer 的取景框計算一致
             let boxFinal = fixedViewfinderBox(container: geo.size, vfOffsetY: vfOffsetY)
-            // MTKView 本身只佔取景框（裁切顯示的拍照模式）；其餘模式仍佔整個畫面
+            // MTKView 本身只佔取景框（裁切顯示模式）；全螢幕模式仍佔整個畫面
             let metalRect: CGRect = (settings.displayMode == .cropFit)
                 ? boxFinal
                 : CGRect(origin: .zero, size: geo.size)
@@ -349,8 +350,6 @@ struct ContentView: View {
                     }
                 )
                     .frame(width: metalRect.width, height: metalRect.height)
-                    // 鏡頭切換過渡的模糊已改在 Metal 渲染器內只作用於影像本身；
-                    // 這裡的壓暗也只蓋在取景範圍內，外框大小與位置在切換焦段時完全不變
                     .overlay(alignment: .topLeading) {
                         let dimRect = (settings.displayMode == .fullScreenFill && cam.captureMode == .photo)
                             ? CGRect(origin: .zero, size: metalRect.size)
@@ -446,19 +445,17 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 橫拿時：數值視窗移到「使用者視角」的取景框上方中央（原本頂部位置跟著旋轉 90°），文字同樣橫向
+                // 橫拿時：資訊欄固定於使用者視角的「觀景窗最左邊、螢幕最上方留白處」
                 if isUISideways {
-                    // 拍攝資訊膠囊：移到使用者視角的取景框左上角。先在「使用者座標系」（寬＝取景框高、高＝取景框寬）
-                    // 排好，再整塊旋轉回實際螢幕
                     ZStack(alignment: .topLeading) {
                         Color.clear.allowsHitTesting(false)
                         telemetryCapsule
-                            .padding(10)
+                            .padding(.top, 4)
                             .allowsHitTesting(false)
                     }
-                    .frame(width: cropFrame.height, height: cropFrame.width)
+                    .frame(width: boxFinal.height, height: geo.size.width)
                     .rotationEffect(.degrees(cam.uiRotationDegrees))
-                    .position(x: cropFrame.midX, y: cropFrame.midY)
+                    .position(x: geo.size.width / 2.0, y: boxFinal.midY)
                 }
 
                 if isUISideways, activeFloatingHUDContent == nil, let toast = cam.toastMessage {
@@ -549,9 +546,8 @@ struct ContentView: View {
     // MARK: - 頂層懸浮毛玻璃介面（頂部僅留極簡規格列與即時直方圖；所有功能列下移至單手拇指操作區）
     private var floatingGlassOverlay: some View {
         VStack(spacing: 7) {
-            // 1. 頂部極簡規格列 + 右上淨空／設定 + 左上迷你直方圖
+            // 1. 頂部極簡規格列 + 右上淨空／設定 + 左上迷你直方圖與地圖資訊
             topMinimalTelemetryRow
-                .padding(.horizontal, 14)
                 .padding(.top, 4)
 
             // 調整參數時的即時數值：縮成一顆小膠囊，顯示在頂部（與提示訊息同一個位置），不再蓋住畫面中央
@@ -616,7 +612,7 @@ struct ContentView: View {
     }
 
     // MARK: - 1. 精簡寬版頂部規格列 (3 字母 LUT 代號讓寬度極度穩定)
-    /// 頂部拍攝資訊膠囊（規格 · EV · 濾鏡）。直拿時在頂部列，橫拿時移到使用者視角的取景框左上角
+    /// 頂部拍攝資訊膠囊（規格 · EV · 濾鏡）。直拿時在頂部列，橫拿時移到使用者視角的觀景窗左上留白處
     private var telemetryCapsule: some View {
         HStack(spacing: 6) {
             if cam.isRecordingVideo {
@@ -691,7 +687,6 @@ struct ContentView: View {
         .overlay(
             Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
         )
-    
         .environment(\.colorScheme, .dark)
     }
 
@@ -743,36 +738,41 @@ struct ContentView: View {
                     }
                 }
             }
+            .padding(.horizontal, 14)
 
-            HStack(alignment: isUISideways ? .top : .center, spacing: 8) {
-                if settings.showLiveHistogram && !isControlsHidden {
-                    LiveHistogramBadge(
-                        bins: cam.histogramBins,
-                        hasClipping: cam.hasHighlightClipping
-                    )
-                    .rotationEffect(.degrees(cam.uiRotationDegrees))
-                    // 直方圖本體約 84×32；橫向時改保留 32×84 的版面空間，旋轉後才不會往上蓋到資訊欄
-                    .frame(width: isUISideways ? 32 : 84, height: isUISideways ? 84 : 32)
-                }
+            if !isControlsHidden && (settings.showLiveHistogram || (settings.showLiveLocation && !settings.liveLocationText.isEmpty)) {
+                RotatedBoxLayout(isSideways: isUISideways) {
+                    HStack(alignment: .center, spacing: 8) {
+                        if settings.showLiveHistogram {
+                            LiveHistogramBadge(
+                                bins: cam.histogramBins,
+                                hasClipping: cam.hasHighlightClipping
+                            )
+                        }
 
-                if settings.showLiveLocation && !settings.liveLocationText.isEmpty && !isControlsHidden {
-                    HStack(spacing: 4) {
-                        Image(systemName: "location")
-                            .symbolRenderingMode(.monochrome)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundColor(Color.yellow)
-                        Text(settings.liveLocationText)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.primary.opacity(0.85))
+                        if settings.showLiveLocation && !settings.liveLocationText.isEmpty {
+                            HStack(spacing: 4) {
+                                Image(systemName: "location")
+                                    .symbolRenderingMode(.monochrome)
+                                    .font(.system(size: 9, weight: .medium))
+                                    .foregroundColor(Color.yellow)
+                                Text(settings.liveLocationText)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.primary.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                        }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Capsule())
+                    .rotationEffect(.degrees(cam.uiRotationDegrees))
                 }
+                .padding(.leading, isUISideways ? 4 : 14)
             }
         }
-    
         .environment(\.colorScheme, .dark)
     }
 
@@ -1541,8 +1541,7 @@ struct ContentView: View {
     // MARK: - 5. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
     private var modeAndFlipCameraRow: some View {
         HStack(spacing: 10) {
-            // 切換控制列：短按在「快捷功能列」與「光學參數列」之間切換（一次只顯示一排）。圖示顯示「按下後會切到哪一排」
-            // 短按：在「快捷功能列」與「光學參數列」之間切換；長按：隱藏所有控制列（點右上角眼睛圖示可恢復）
+            // 短按：在「快捷功能列」與「光學參數列」之間切換；長按：隱藏所有控制列
             Image(systemName: controlBarPage == 0 ? "camera.aperture" : "slider.horizontal.3")
                 .symbolRenderingMode(.monochrome)
                 .font(.system(size: 13, weight: .semibold))
@@ -1694,7 +1693,7 @@ struct ContentView: View {
     // MARK: - 6. 主快門列 (左下單一相片集按鈕 · 中央快門 · 右下 LUT 圓鈕)
     private var shutterRow: some View {
         HStack {
-            // 左下角：單一「相片集」入口（點擊檢視已拍相片集、授權加入相簿照片，點選目標相片後瀏覽資訊並進入編輯！）
+            // 左下角：單一「相片集」入口
             Button {
                 fireTickHaptic()
                 showGallerySheet = true
@@ -1900,7 +1899,6 @@ struct ContentView: View {
                     cam.persistCurrentCameraStateIfEnabled()
                 }
         )
-
     }
 
     private var shutterRingColor: Color {
@@ -1910,28 +1908,31 @@ struct ContentView: View {
     }
 
     /// 固定取景框（座標為取景層本身的座標）。
-    /// 影片：9:16 框置中並略往上移；拍照：3:4 框，寬度與影片框一致（高度 = 寬 × 4/3），垂直置中並套用 `vfOffsetY`。
+    /// 影片：9:16 框置中並略往上移；拍照：獨立寬度（左右各留 photoHorizontalInset），高度為寬度 × 4/3。
     private func fixedViewfinderBox(container: CGSize, vfOffsetY: CGFloat) -> CGRect {
-        // ↓ 想調整取景框大小／位置只要改這三個數字（單位 pt）
-        let vfVideoShrink: CGFloat = 110    // 影片框相對「寬度撐滿」高度再縮短多少；愈大框愈小（1 吋約 160pt）
-        let vfVideoOffsetY: CGFloat = -24   // 影片框垂直位移（負值＝往上）
+        let vfVideoShrink: CGFloat = 110
+        let vfVideoOffsetY: CGFloat = -24
         let videoBase = calculateActiveCropRect(in: container, portraitRatio: 9.0 / 16.0)
         let videoH = max(200, videoBase.height - vfVideoShrink)
-        let sharedW = videoH * 9.0 / 16.0   // 拍照與影片共用的框寬
+        let videoW = videoH * 9.0 / 16.0
 
         if cam.captureMode != .photo {
             return CGRect(
-                x: (container.width - sharedW) / 2.0,
+                x: (container.width - videoW) / 2.0,
                 y: (container.height - videoH) / 2.0 + vfVideoOffsetY,
-                width: sharedW,
+                width: videoW,
                 height: videoH
             )
         }
-        let photoH = sharedW * 4.0 / 3.0
+
+        // 拍照模式獨立寬度：預設左右各留 12pt（設為 0 即滿版；若希望橫向資訊欄完全不壓到 4:3 畫面可改為 28）
+        let photoHorizontalInset: CGFloat = 12
+        let photoW = max(200, container.width - photoHorizontalInset * 2.0)
+        let photoH = photoW * 4.0 / 3.0
         return CGRect(
-            x: (container.width - sharedW) / 2.0,
+            x: (container.width - photoW) / 2.0,
             y: (container.height - photoH) / 2.0 + vfOffsetY,
-            width: sharedW,
+            width: photoW,
             height: photoH
         )
     }
@@ -2009,6 +2010,32 @@ private extension EnvironmentValues {
     var uiRotation: Double {
         get { self[UIRotationKey.self] }
         set { self[UIRotationKey.self] = newValue }
+    }
+}
+
+/// 將子視圖旋轉 ±90° 時同步交換版面佔用的寬與高，避免動態寬度元件被裁切或錯位
+private struct RotatedBoxLayout: Layout {
+    let isSideways: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let first = subviews.first else { return .zero }
+        let childProposal = isSideways
+            ? ProposedViewSize(width: proposal.height, height: proposal.width)
+            : proposal
+        let measured = first.sizeThatFits(childProposal)
+        return isSideways ? CGSize(width: measured.height, height: measured.width) : measured
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let first = subviews.first else { return }
+        let childProposal = isSideways
+            ? ProposedViewSize(width: bounds.height, height: bounds.width)
+            : ProposedViewSize(width: bounds.width, height: bounds.height)
+        first.place(
+            at: CGPoint(x: bounds.midX, y: bounds.midY),
+            anchor: .center,
+            proposal: childProposal
+        )
     }
 }
 
