@@ -36,6 +36,9 @@ struct ContentView: View {
     @State private var isScrubbingLUTIntensity = false
     @State private var lutDragAnchor: Float? = nil
     // LUT 圓鈕長按後的方向鎖定：上下＝強度、左右＝快速切換濾鏡（皆採螢幕座標，與其他操作列邏輯一致）
+    /// 控制列頁面：0＝快捷功能列（焦段/EV/比例/格式…）、1＝光學參數列（光圈/快門/ISO/白平衡/對焦）。
+    /// 一次只顯示一排，騰出空間給取景區；記住上次的選擇。
+    @AppStorage("zsc_control_bar_page") private var controlBarPage: Int = 0
     @State private var lutSwipeAxisHorizontal: Bool? = nil
     @State private var lutSwipeStartIdx: Int? = nil
     @State private var lutSwipeConsumed: Int = 0
@@ -498,6 +501,15 @@ struct ContentView: View {
                 String(format: "%+.1f EV", cam.evBias)
             )
         }
+        if isScrubbingLUTIntensity {
+            if let lut = cam.selectedLUT {
+                return (
+                    cam.localizedLUTName(lut, lang: settings.language),
+                    "\(Int((cam.lutIntensity * 100).rounded()))%"
+                )
+            }
+            return (settings.tr("濾鏡", "Filter"), settings.tr("原圖", "OFF"))
+        }
         if let param = scrubbingManualParam {
             return (
                 param.title(lang: settings.language),
@@ -549,14 +561,14 @@ struct ContentView: View {
             }
 
             // 4. 下移至拇指區的快捷功能列（焦段長按滑選 · EV 點擊+滑動 · 比例 · 格式 · 閃光燈 · 倒數）
-            if !isControlsHidden && !cam.isSystemCameraControlFullscreen {
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && controlBarPage == 0 {
                 integratedGlassControlCapsule
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
             // 5. 五大光學參數毛玻璃列（開啟濾鏡選單時暫時收起，讓出空間給濾鏡轉盤，取景區不會被往上擠壓）
-            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu {
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu && controlBarPage == 1 {
                 proOpticalGlassStrip
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
@@ -1220,7 +1232,7 @@ struct ContentView: View {
                                         cam.isScrubbingLUTIntensityActive = true
                                         lutDragAnchor = cam.lutIntensity
                                     }
-                                    let delta = Float(-drag.translation.height / 145.0)
+                                    let delta = Float(-userDelta(drag.translation).height / 145.0)
                                     cam.lutIntensity = max(0.0, min(1.0, (lutDragAnchor ?? 1.0) + delta))
                                 default:
                                     break
@@ -1484,6 +1496,31 @@ struct ContentView: View {
     // MARK: - 5. 拍照 / 錄影切換器 + 前後鏡頭切換鈕
     private var modeAndFlipCameraRow: some View {
         HStack(spacing: 10) {
+            // 切換控制列：短按在「快捷功能列」與「光學參數列」之間切換（一次只顯示一排）。圖示顯示「按下後會切到哪一排」
+            Button {
+                fireTickHaptic()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    controlBarPage = (controlBarPage == 0) ? 1 : 0
+                    if isControlsHidden { isControlsHidden = false }
+                }
+                cam.showToast(controlBarPage == 0
+                    ? settings.tr("快捷功能列", "Quick Bar")
+                    : settings.tr("光圈 / 快門 / ISO 列", "Exposure Bar"))
+            } label: {
+                Image(systemName: controlBarPage == 0 ? "camera.aperture" : "slider.horizontal.3")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13, weight: .semibold))
+                    .rotationEffect(.degrees(cam.uiRotationDegrees))
+                    .frame(width: 32, height: 32)
+                    .background(.ultraThinMaterial)
+                    .foregroundColor(.primary)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
+                    )
+            }
+            .accessibilityLabel(settings.tr("切換控制列", "Switch Control Bar"))
+
             HStack(spacing: 4) {
                 ForEach(CameraCaptureMode.allCases) { mode in
                     let selected = (cam.captureMode == mode)
@@ -1624,42 +1661,6 @@ struct ContentView: View {
         }
     }
 
-    private var lutFloatingCapsule: some View {
-        let hasLUT = cam.selectedLUT != nil
-        let name = hasLUT
-            ? cam.localizedLUTName(cam.selectedLUT, lang: settings.language)
-            : settings.tr("原圖", "OFF")
-        let pct = Int((cam.lutIntensity * 100).rounded())
-        return VStack(spacing: 4) {
-            HStack(spacing: 7) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 9, weight: .bold))
-                    .opacity(0.55)
-                Text(hasLUT ? "\(name) \(pct)%" : name)
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .lineLimit(1)
-                    .foregroundColor(hasLUT ? accent : .primary)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .opacity(0.55)
-            }
-            if hasLUT {
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.18))
-                    Capsule()
-                        .fill(accent)
-                        .frame(width: 84 * CGFloat(max(0, min(1, cam.lutIntensity))))
-                }
-                .frame(width: 84, height: 3)
-            }
-        }
-        .foregroundColor(.primary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(accent.opacity(0.75), lineWidth: 1))
-    }
-
     private var bottomRightLUTButton: some View {
         let isDngLocked = cam.isPureDNGNoFilterLocked
         let hasLUT = !isDngLocked && (cam.selectedLUT != nil)
@@ -1675,13 +1676,19 @@ struct ContentView: View {
         }
         .frame(width: 46, height: 46)
         .background {
-            if isActive {
+            if isScrubbingLUTIntensity {
+                Circle().fill(Color.yellow)
+            } else if isActive {
                 Circle().fill(.ultraThinMaterial).overlay(Circle().fill(Color.yellow.opacity(0.22)))
             } else {
                 Circle().fill(.ultraThinMaterial)
             }
         }
-        .foregroundColor(isDngLocked ? .primary.opacity(0.45) : (isActive ? accent : .primary))
+        .foregroundColor(
+            isScrubbingLUTIntensity
+                ? .black
+                : (isDngLocked ? .primary.opacity(0.45) : (isActive ? accent : .primary))
+        )
         .clipShape(Circle())
         .overlay(
             Circle().stroke(isActive ? Color.yellow.opacity(0.5) : Color.primary.opacity(0.18), lineWidth: 0.7)
@@ -1771,17 +1778,7 @@ struct ContentView: View {
                     cam.persistCurrentCameraStateIfEnabled()
                 }
         )
-        // 長按時懸浮在原按鈕位置的小膠囊：顯示目前濾鏡與強度；外層已隨手機方向旋轉，所以文字會跟著橫向。
-        // 膠囊朝「有空間的一側」展開：直拿與橫拿(+90°)往使用者的左邊，橫拿(-90°)往右邊，實際上都是往畫面內側
-        .overlay(alignment: cam.uiRotationDegrees < -45 ? .leading : .trailing) {
-            if isScrubbingLUTIntensity {
-                lutFloatingCapsule
-                    .fixedSize()
-                    .allowsHitTesting(false)
-                    .transition(AnyTransition.opacity)
-            }
-        }
-        .zIndex(isScrubbingLUTIntensity ? 10 : 0)
+
     }
 
     private var shutterRingColor: Color {
@@ -1795,7 +1792,7 @@ struct ContentView: View {
     private func fixedViewfinderBox(container: CGSize, vfOffsetY: CGFloat) -> CGRect {
         guard cam.captureMode == .photo else { return CGRect(origin: .zero, size: container) }
         // ↓ 想調整取景框與操作列的距離只要改這個數字（單位 pt，愈大框愈小；0 = 不縮小）
-        let vfBoxShrink: CGFloat = 20
+        let vfBoxShrink: CGFloat = 0
         let base = calculateActiveCropRect(in: container, portraitRatio: 3.0 / 4.0).offsetBy(dx: 0, dy: vfOffsetY)
         let newH = max(200, base.height - vfBoxShrink)
         let newW = newH * 3.0 / 4.0
