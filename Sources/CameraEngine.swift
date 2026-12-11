@@ -421,6 +421,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private var telemetryTask: Task<Void, Never>?
     private var recordingTimerTask: Task<Void, Never>?
     private var lensBlurTimeoutTask: Task<Void, Never>?
+    private var transitionToken: UInt64 = 0
     private var simulatorBaseImage: CIImage?
     private let motionManager = CMMotionManager()
     private var hasHydratedGalleryOnce = false
@@ -434,6 +435,7 @@ final class CameraEngine: NSObject, ObservableObject {
     nonisolated(unsafe) private var backTeleBaseMM: CGFloat = 77.0
     nonisolated(unsafe) private var frontLensBaseMM: CGFloat = 24.0
     nonisolated(unsafe) private var isLensSwitchInFlight: Bool = false
+    nonisolated(unsafe) private var activeTransitionToken: UInt64 = 0
     nonisolated(unsafe) private var pendingTransitionDeviceType: AVCaptureDevice.DeviceType? = nil
     nonisolated(unsafe) private var pendingTransitionPosition: AVCaptureDevice.Position? = nil
     nonisolated(unsafe) private var arrivedTransitionFrames: Int = 0
@@ -1116,7 +1118,6 @@ final class CameraEngine: NSObject, ObservableObject {
         let clampedMM = max(minEquivalentMM, min(maxEquivalentMM, targetMM))
         currentEquivalentMM = clampedMM
         activeTargetEquivalentMM = clampedMM
-        renderer.setTargetEquivalentMM(clampedMM)
 
         if syncHardwareControl, #available(iOS 18.0, *) {
             let val = Float(clampedMM)
@@ -1127,11 +1128,13 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
 
+        var didTriggerLensSwitch = false
         if !isUsingFrontCamera && !isRecordingVideo {
             if isInteractivePinch {
                 // 雙指縮放進行中採用遲滯區間（Hysteresis）與單一佇列保護，徹底避免在 24mm 交界來回切換鏡頭造成閃爍與忽大忽小
                 if !isLensSwitchInFlight, let desired = chooseRearLensWithHysteresis(for: clampedMM) {
                     if desired != currentLens {
+                        didTriggerLensSwitch = true
                         switchLens(to: desired, preserveTargetMM: clampedMM)
                     }
                 }
@@ -1140,9 +1143,15 @@ final class CameraEngine: NSObject, ObservableObject {
                     ?? rearLenses.first
                     ?? currentLens
                 if candidate != currentLens {
+                    didTriggerLensSwitch = true
                     switchLens(to: candidate, preserveTargetMM: clampedMM)
                 }
             }
+        }
+
+        // 未切換實體鏡頭時才立刻更新渲染焦距；有切換實體鏡頭時改由新鏡頭首幀抵達再同步，避免模糊期間舊畫面比例跳動
+        if !didTriggerLensSwitch {
+            renderer.setTargetEquivalentMM(clampedMM)
         }
 
         if isSimulatorMode {
@@ -1200,9 +1209,9 @@ final class CameraEngine: NSObject, ObservableObject {
         let targetMM = preserveTargetMM ?? lens.baseEquivalentMM
         currentEquivalentMM = targetMM
         activeTargetEquivalentMM = targetMM
-        renderer.setTargetEquivalentMM(targetMM)
 
         guard lens != currentLens else {
+            renderer.setTargetEquivalentMM(targetMM)
             if isSimulatorMode { renderSimulatorFrame() }
             return
         }
@@ -1214,6 +1223,7 @@ final class CameraEngine: NSObject, ObservableObject {
         resetExposureAndLocksStateOnly()
 
         if isSimulatorMode {
+            renderer.setTargetEquivalentMM(targetMM)
             withAnimation(.easeOut(duration: 0.08)) { isTransitioningLens = true }
             currentAperture = lens.aperture
             supportsPureBayerRaw = (lens.position == .back)
@@ -1228,22 +1238,32 @@ final class CameraEngine: NSObject, ObservableObject {
             return
         }
 
-        // 啟動實體鏡頭切換毛玻璃柔化過渡（待新鏡頭送出穩定幀後自動淡出）
+        // 遞增本次切換序號並立即凍結模糊（待新鏡頭送出 3 幀穩定畫面後才解除）
+        transitionToken &+= 1
+        let currentToken = transitionToken
         withAnimation(.easeOut(duration: 0.09)) {
             isTransitioningLens = true
         }
         videoQueue.async { [weak self] in
+            self?.activeTransitionToken = currentToken
             self?.pendingTransitionDeviceType = lens.deviceType
             self?.pendingTransitionPosition = lens.position
             self?.arrivedTransitionFrames = 0
         }
+
+        // 僅作硬體異常防卡死保底（1.5 秒），正常情況會由新鏡頭穩定幀提前取消
         lensBlurTimeoutTask?.cancel()
         lensBlurTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 460_000_000)
-            if !Task.isCancelled {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    self?.isTransitioningLens = false
-                }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled, self.transitionToken == currentToken else { return }
+            self.videoQueue.async { [weak self] in
+                guard let self, self.activeTransitionToken == currentToken else { return }
+                self.pendingTransitionDeviceType = nil
+                self.pendingTransitionPosition = nil
+            }
+            self.renderer.setTargetEquivalentMM(self.activeTargetEquivalentMM)
+            withAnimation(.easeOut(duration: 0.22)) {
+                self.isTransitioningLens = false
             }
         }
 
@@ -2599,22 +2619,33 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
 
-        // 1. 直接從該幀所屬 AVCaptureConnection 讀取實際拍攝此幀的實體鏡頭基礎焦距，100% 杜絕切換鏡頭過渡期的畫面忽大忽小！
+        // 1. 直接從該幀所屬 AVCaptureConnection 讀取實際拍攝此幀的實體鏡頭基礎焦距，切換期間丟棄舊鏡頭殘餘幀並待新鏡頭穩定後才解除模糊
         let frameBaseMM: CGFloat
         if let srcDevice = (connection.inputPorts.first?.input as? AVCaptureDeviceInput)?.device {
             if let expectedType = pendingTransitionDeviceType,
-               let expectedPos = pendingTransitionPosition,
-               srcDevice.deviceType == expectedType,
-               srcDevice.position == expectedPos {
-                arrivedTransitionFrames += 1
-                if arrivedTransitionFrames >= 2 {
-                    pendingTransitionDeviceType = nil
-                    pendingTransitionPosition = nil
-                    Task { @MainActor [weak self] in
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            self?.isTransitioningLens = false
+               let expectedPos = pendingTransitionPosition {
+                if srcDevice.deviceType == expectedType && srcDevice.position == expectedPos {
+                    arrivedTransitionFrames += 1
+                    if arrivedTransitionFrames == 1 {
+                        // 新鏡頭首幀抵達時才套用目標焦距，避免模糊期間舊畫面比例跳動
+                        renderer.setTargetEquivalentMM(activeTargetEquivalentMM)
+                    }
+                    if arrivedTransitionFrames >= 3 {
+                        let completedToken = activeTransitionToken
+                        pendingTransitionDeviceType = nil
+                        pendingTransitionPosition = nil
+                        Task { @MainActor [weak self] in
+                            guard let self, self.transitionToken == completedToken else { return }
+                            self.lensBlurTimeoutTask?.cancel()
+                            self.lensBlurTimeoutTask = nil
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                self.isTransitioningLens = false
+                            }
                         }
                     }
+                } else {
+                    // 切換進行中：直接丟棄舊鏡頭管線內殘留的緩衝幀，徹底杜絕舊焦段畫面閃現
+                    return
                 }
             }
 
