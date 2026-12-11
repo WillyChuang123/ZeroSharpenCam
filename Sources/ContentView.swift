@@ -39,6 +39,8 @@ struct ContentView: View {
     /// 控制列頁面：0＝快捷功能列（焦段/EV/比例/格式…）、1＝光學參數列（光圈/快門/ISO/白平衡/對焦）。
     /// 一次只顯示一排，騰出空間給取景區；記住上次的選擇。
     @AppStorage("zsc_control_bar_page") private var controlBarPage: Int = 0
+    /// 長按切換鈕：只隱藏「快捷功能列＋光學參數列」，其餘按鈕（模式切換、快門列等）維持顯示
+    @State private var barsHidden = false
     @State private var lutSwipeAxisHorizontal: Bool? = nil
     @State private var lutSwipeStartIdx: Int? = nil
     @State private var lutSwipeConsumed: Int = 0
@@ -588,14 +590,14 @@ struct ContentView: View {
             }
 
             // 4. 下移至拇指區的快捷功能列（焦段長按滑選 · EV 點擊+滑動 · 比例 · 格式 · 閃光燈 · 倒數）
-            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu && controlBarPage == 0 {
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu && !barsHidden && controlBarPage == 0 {
                 integratedGlassControlCapsule
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
             // 5. 五大光學參數毛玻璃列（開啟濾鏡選單時暫時收起，讓出空間給濾鏡轉盤，取景區不會被往上擠壓）
-            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu && controlBarPage == 1 {
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu && !barsHidden && controlBarPage == 1 {
                 proOpticalGlassStrip
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
@@ -1557,6 +1559,7 @@ struct ContentView: View {
                     fireTickHaptic()
                     withAnimation(.easeInOut(duration: 0.18)) {
                         controlBarPage = (controlBarPage == 0) ? 1 : 0
+                        barsHidden = false
                         if isControlsHidden { isControlsHidden = false }
                     }
                     cam.showToast(controlBarPage == 0
@@ -1566,13 +1569,14 @@ struct ContentView: View {
                 .onLongPressGesture(minimumDuration: 0.4) {
                     fireImpactHaptic()
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        isControlsHidden = true
-                        showFilterMenu = false
+                        barsHidden.toggle()
                     }
-                    cam.showToast(settings.tr("控制列已隱藏（點右上角眼睛恢復）", "Controls hidden (tap the eye to restore)"))
+                    cam.showToast(barsHidden
+                        ? settings.tr("已隱藏快捷／參數列（長按或點切換鈕恢復）", "Bars hidden (long-press or tap to restore)")
+                        : settings.tr("已顯示控制列", "Bars shown"))
                 }
                 .accessibilityAddTraits(.isButton)
-                .accessibilityLabel(settings.tr("切換控制列（長按隱藏）", "Switch Control Bar (long-press to hide)"))
+                .accessibilityLabel(settings.tr("切換控制列（長按隱藏／顯示）", "Switch Control Bar (long-press to hide/show)"))
 
             quickFocalButton
 
@@ -1905,29 +1909,31 @@ struct ContentView: View {
         return cam.saveFormat == .jpeg ? base : accent
     }
 
-    /// 固定取景框（座標為取景層本身的座標、已含垂直位移）。
-    /// 拍照：3:4 直向框，上緣位置不變、固定縮短 `vfBoxShrink` 讓下緣離開操作列；錄影：整個畫面。
+    /// 固定取景框（座標為取景層本身的座標）。
+    /// 影片：9:16 框置中並略往上移；拍照：3:4 框，寬度與影片框一致（高度 = 寬 × 4/3），垂直置中並套用 `vfOffsetY`。
     private func fixedViewfinderBox(container: CGSize, vfOffsetY: CGFloat) -> CGRect {
-        guard cam.captureMode == .photo else {
-            // 影片：9:16 取景框置中，高度縮短一點並略往上移，避免壓到控制列（單位 pt，想調整只要改這兩個數字）
-            let vfVideoShrink: CGFloat = 60
-            let vfVideoOffsetY: CGFloat = -24
-            let base = calculateActiveCropRect(in: container, portraitRatio: 9.0 / 16.0)
-            let h = max(200, base.height - vfVideoShrink)
-            let w = h * 9.0 / 16.0
+        // ↓ 想調整取景框大小／位置只要改這三個數字（單位 pt）
+        let vfVideoShrink: CGFloat = 110    // 影片框相對「寬度撐滿」高度再縮短多少；愈大框愈小（1 吋約 160pt）
+        let vfVideoOffsetY: CGFloat = -24   // 影片框垂直位移（負值＝往上）
+        let videoBase = calculateActiveCropRect(in: container, portraitRatio: 9.0 / 16.0)
+        let videoH = max(200, videoBase.height - vfVideoShrink)
+        let sharedW = videoH * 9.0 / 16.0   // 拍照與影片共用的框寬
+
+        if cam.captureMode != .photo {
             return CGRect(
-                x: (container.width - w) / 2.0,
-                y: (container.height - h) / 2.0 + vfVideoOffsetY,
-                width: w,
-                height: h
+                x: (container.width - sharedW) / 2.0,
+                y: (container.height - videoH) / 2.0 + vfVideoOffsetY,
+                width: sharedW,
+                height: videoH
             )
         }
-        // ↓ 想調整取景框與操作列的距離只要改這個數字（單位 pt，愈大框愈小；0 = 不縮小）
-        let vfBoxShrink: CGFloat = 0
-        let base = calculateActiveCropRect(in: container, portraitRatio: 3.0 / 4.0).offsetBy(dx: 0, dy: vfOffsetY)
-        let newH = max(200, base.height - vfBoxShrink)
-        let newW = newH * 3.0 / 4.0
-        return CGRect(x: (container.width - newW) / 2.0, y: base.minY, width: newW, height: newH)
+        let photoH = sharedW * 4.0 / 3.0
+        return CGRect(
+            x: (container.width - sharedW) / 2.0,
+            y: (container.height - photoH) / 2.0 + vfOffsetY,
+            width: sharedW,
+            height: photoH
+        )
     }
 
     // MARK: - 座標輔助
