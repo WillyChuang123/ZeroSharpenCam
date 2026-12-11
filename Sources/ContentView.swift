@@ -445,13 +445,20 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 橫拿時：資訊欄固定於使用者視角的「觀景窗最左邊、螢幕最上方留白處」
+                // 橫拿時（無論向左或向右旋轉）：左上留白固定拍攝資訊欄，左下留白固定 Histogram + 定位資訊
                 if isUISideways {
-                    ZStack(alignment: .topLeading) {
-                        Color.clear.allowsHitTesting(false)
+                    ZStack {
                         telemetryCapsule
                             .padding(.top, 4)
                             .allowsHitTesting(false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                        if !isControlsHidden && hasHistogramOrLocation {
+                            histogramAndLocationRow
+                                .padding(.bottom, 4)
+                                .allowsHitTesting(false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        }
                     }
                     .frame(width: boxFinal.height, height: geo.size.width)
                     .rotationEffect(.degrees(cam.uiRotationDegrees))
@@ -546,7 +553,7 @@ struct ContentView: View {
     // MARK: - 頂層懸浮毛玻璃介面（頂部僅留極簡規格列與即時直方圖；所有功能列下移至單手拇指操作區）
     private var floatingGlassOverlay: some View {
         VStack(spacing: 7) {
-            // 1. 頂部極簡規格列 + 右上淨空／設定 + 左上迷你直方圖與地圖資訊
+            // 1. 頂部極簡規格列 + 右上淨空／設定 + 直向迷你直方圖與地圖資訊
             topMinimalTelemetryRow
                 .padding(.top, 4)
 
@@ -690,6 +697,40 @@ struct ContentView: View {
         .environment(\.colorScheme, .dark)
     }
 
+    private var hasHistogramOrLocation: Bool {
+        settings.showLiveHistogram || (settings.showLiveLocation && !settings.liveLocationText.isEmpty)
+    }
+
+    private var histogramAndLocationRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            if settings.showLiveHistogram {
+                LiveHistogramBadge(
+                    bins: cam.histogramBins,
+                    hasClipping: cam.hasHighlightClipping
+                )
+            }
+
+            if settings.showLiveLocation && !settings.liveLocationText.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "location")
+                        .symbolRenderingMode(.monochrome)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(Color.yellow)
+                    Text(settings.liveLocationText)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(.primary.opacity(0.85))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
     private var topMinimalTelemetryRow: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
@@ -740,37 +781,9 @@ struct ContentView: View {
             }
             .padding(.horizontal, 14)
 
-            if !isControlsHidden && (settings.showLiveHistogram || (settings.showLiveLocation && !settings.liveLocationText.isEmpty)) {
-                RotatedBoxLayout(isSideways: isUISideways) {
-                    HStack(alignment: .center, spacing: 8) {
-                        if settings.showLiveHistogram {
-                            LiveHistogramBadge(
-                                bins: cam.histogramBins,
-                                hasClipping: cam.hasHighlightClipping
-                            )
-                        }
-
-                        if settings.showLiveLocation && !settings.liveLocationText.isEmpty {
-                            HStack(spacing: 4) {
-                                Image(systemName: "location")
-                                    .symbolRenderingMode(.monochrome)
-                                    .font(.system(size: 9, weight: .medium))
-                                    .foregroundColor(Color.yellow)
-                                Text(settings.liveLocationText)
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.primary.opacity(0.85))
-                                    .lineLimit(1)
-                            }
-                            .fixedSize()
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                        }
-                    }
-                    .rotationEffect(.degrees(cam.uiRotationDegrees))
-                }
-                .padding(.leading, isUISideways ? 4 : 14)
+            if !isUISideways && !isControlsHidden && hasHistogramOrLocation {
+                histogramAndLocationRow
+                    .padding(.leading, 14)
             }
         }
         .environment(\.colorScheme, .dark)
@@ -2010,32 +2023,6 @@ private extension EnvironmentValues {
     var uiRotation: Double {
         get { self[UIRotationKey.self] }
         set { self[UIRotationKey.self] = newValue }
-    }
-}
-
-/// 將子視圖旋轉 ±90° 時同步交換版面佔用的寬與高，避免動態寬度元件被裁切或錯位
-private struct RotatedBoxLayout: Layout {
-    let isSideways: Bool
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let first = subviews.first else { return .zero }
-        let childProposal = isSideways
-            ? ProposedViewSize(width: proposal.height, height: proposal.width)
-            : proposal
-        let measured = first.sizeThatFits(childProposal)
-        return isSideways ? CGSize(width: measured.height, height: measured.width) : measured
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let first = subviews.first else { return }
-        let childProposal = isSideways
-            ? ProposedViewSize(width: bounds.height, height: bounds.width)
-            : ProposedViewSize(width: bounds.width, height: bounds.height)
-        first.place(
-            at: CGPoint(x: bounds.midX, y: bounds.midY),
-            anchor: .center,
-            proposal: childProposal
-        )
     }
 }
 
