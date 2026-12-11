@@ -301,7 +301,7 @@ struct ContentView: View {
             // 切換比例時外框位置與大小不會跳動；錄影則使用整個畫面。需與 MetalCameraRenderer 的取景框計算一致
             let boxFinal = fixedViewfinderBox(container: geo.size, vfOffsetY: vfOffsetY)
             // MTKView 本身只佔取景框（裁切顯示的拍照模式）；其餘模式仍佔整個畫面
-            let metalRect: CGRect = (settings.displayMode == .cropFit && cam.captureMode == .photo)
+            let metalRect: CGRect = (settings.displayMode == .cropFit)
                 ? boxFinal
                 : CGRect(origin: .zero, size: geo.size)
             let cropFrame = calculateActiveCropRect(in: boxFinal.size, portraitRatio: activeRatio)
@@ -443,9 +443,44 @@ struct ContentView: View {
                 }
 
                 // 橫拿時：數值視窗移到「使用者視角」的取景框上方中央（原本頂部位置跟著旋轉 90°），文字同樣橫向
+                if isUISideways {
+                    // 拍攝資訊膠囊：移到使用者視角的取景框左上角。先在「使用者座標系」（寬＝取景框高、高＝取景框寬）
+                    // 排好，再整塊旋轉回實際螢幕
+                    ZStack(alignment: .topLeading) {
+                        Color.clear.allowsHitTesting(false)
+                        telemetryCapsule
+                            .padding(10)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(width: cropFrame.height, height: cropFrame.width)
+                    .rotationEffect(.degrees(cam.uiRotationDegrees))
+                    .position(x: cropFrame.midX, y: cropFrame.midY)
+                }
+
+                if isUISideways, activeFloatingHUDContent == nil, let toast = cam.toastMessage {
+                    let th = Double(cam.uiRotationDegrees) * Double.pi / 180.0
+                    let reach = max(0, cropFrame.width / 2.0 - 66.0)
+                    Text(toast)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial)
+                        .foregroundColor(accent)
+                        .clipShape(Capsule())
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
+                        .position(
+                            x: cropFrame.midX + CGFloat(sin(th)) * reach,
+                            y: cropFrame.midY - CGFloat(cos(th)) * reach
+                        )
+                        .allowsHitTesting(false)
+                        .transition(AnyTransition.opacity)
+                }
+
                 if isUISideways, let hud = activeFloatingHUDContent {
                     let th = Double(cam.uiRotationDegrees) * Double.pi / 180.0
-                    let reach = max(0, cropFrame.width / 2.0 - 26.0)
+                    let reach = max(0, cropFrame.width / 2.0 - 66.0)
                     hudPill(hud)
                         .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .position(
@@ -533,9 +568,10 @@ struct ContentView: View {
                     hudPill(hud)
                         .transition(AnyTransition.opacity)
                 }
-            } else if let toast = cam.toastMessage {
+            } else if !isUISideways, let toast = cam.toastMessage {
                 Text(toast)
                     .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(.ultraThinMaterial)
@@ -561,7 +597,7 @@ struct ContentView: View {
             }
 
             // 4. 下移至拇指區的快捷功能列（焦段長按滑選 · EV 點擊+滑動 · 比例 · 格式 · 閃光燈 · 倒數）
-            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && controlBarPage == 0 {
+            if !isControlsHidden && !cam.isSystemCameraControlFullscreen && !showFilterMenu && controlBarPage == 0 {
                 integratedGlassControlCapsule
                     .padding(.horizontal, 14)
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
@@ -587,82 +623,89 @@ struct ContentView: View {
     }
 
     // MARK: - 1. 精簡寬版頂部規格列 (3 字母 LUT 代號讓寬度極度穩定)
+    /// 頂部拍攝資訊膠囊（規格 · EV · 濾鏡）。直拿時在頂部列，橫拿時移到使用者視角的取景框左上角
+    private var telemetryCapsule: some View {
+        HStack(spacing: 6) {
+            if cam.isRecordingVideo {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 7, height: 7)
+                Text("REC \(CameraEngine.formatDuration(cam.recordingSeconds))")
+                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.red)
+                    .lineLimit(1)
+            } else {
+                Circle()
+                    .fill(cam.supportsPureBayerRaw || cam.captureMode == .video ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+
+                Text(topPrimarySpecText)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+
+            Text("|")
+                .font(.system(size: 10))
+                .foregroundColor(.primary.opacity(0.3))
+
+            Button {
+                fireTickHaptic()
+                cam.setExposureBias(0.0)
+            } label: {
+                Text(String(format: "EV %+.1f", cam.evBias))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(abs(cam.evBias) > 0.05 ? accent : .primary.opacity(0.85))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Text("|")
+                .font(.system(size: 10))
+                .foregroundColor(.primary.opacity(0.3))
+
+            if cam.isPureDNGNoFilterLocked {
+                Text("RAW")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(accent.opacity(0.85))
+                    .lineLimit(1)
+            } else if let lut = cam.selectedLUT {
+                Text("\(cam.localizedLUTName(lut, lang: settings.language)) \(Int((cam.lutIntensity * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(accent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            } else {
+                Text(settings.tr("原圖", "OFF"))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(.primary.opacity(0.7))
+                    .lineLimit(1)
+            }
+
+            if cam.isAEAFLocked {
+                Image(systemName: "lock")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(accent)
+            }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
+        )
+    }
+
     private var topMinimalTelemetryRow: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    if cam.isRecordingVideo {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                        Text("REC \(CameraEngine.formatDuration(cam.recordingSeconds))")
-                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.red)
-                            .lineLimit(1)
-                    } else {
-                        Circle()
-                            .fill(cam.supportsPureBayerRaw || cam.captureMode == .video ? Color.green : Color.orange)
-                            .frame(width: 6, height: 6)
-
-                        Text(topPrimarySpecText)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-
-                    Text("|")
-                        .font(.system(size: 10))
-                        .foregroundColor(.primary.opacity(0.3))
-
-                    Button {
-                        fireTickHaptic()
-                        cam.setExposureBias(0.0)
-                    } label: {
-                        Text(String(format: "EV %+.1f", cam.evBias))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(abs(cam.evBias) > 0.05 ? accent : .primary.opacity(0.85))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    Text("|")
-                        .font(.system(size: 10))
-                        .foregroundColor(.primary.opacity(0.3))
-
-                    if cam.isPureDNGNoFilterLocked {
-                        Text("RAW")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(accent.opacity(0.85))
-                            .lineLimit(1)
-                    } else if let lut = cam.selectedLUT {
-                        Text("\(cam.localizedLUTName(lut, lang: settings.language)) \(Int((cam.lutIntensity * 100).rounded()))%")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(accent)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                    } else {
-                        Text(settings.tr("原圖", "OFF"))
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(.primary.opacity(0.7))
-                            .lineLimit(1)
-                    }
-
-                    if cam.isAEAFLocked {
-                        Image(systemName: "lock")
-                            .symbolRenderingMode(.monochrome)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(accent)
-                    }
+                if !isUISideways {
+                    telemetryCapsule
                 }
-                .lineLimit(1)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
-                )
 
                 Spacer(minLength: 4)
 
@@ -1077,8 +1120,10 @@ struct ContentView: View {
                             Text(settings.tr("刪除", "Del"))
                         }
                         .font(.system(size: 10, weight: .bold))
+                        .fixedSize()
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, isUISideways ? 10 : 4)
                         .background(Color.red.opacity(0.2))
                         .foregroundColor(.red.opacity(0.95))
                         .clipShape(Capsule())
@@ -1103,8 +1148,10 @@ struct ContentView: View {
                 } label: {
                     Text(".cube")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .fixedSize()
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, isUISideways ? 10 : 4)
                         .background(Color.primary.opacity(0.12))
                         .foregroundColor(.primary.opacity(0.85))
                         .clipShape(Capsule())
@@ -1273,6 +1320,7 @@ struct ContentView: View {
                     Text("\(count)/\(maxSlots)")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                 }
+                .rotationEffect(.degrees(cam.uiRotationDegrees))
                 .frame(width: 40, height: 38)
                 .background(Color.primary.opacity(0.12))
                 .foregroundColor(accent)
@@ -1294,6 +1342,7 @@ struct ContentView: View {
                     Text("\(maxSlots)/\(maxSlots)")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                 }
+                .rotationEffect(.degrees(cam.uiRotationDegrees))
                 .frame(width: 40, height: 38)
                 .background(Color.yellow.opacity(0.14))
                 .foregroundColor(accent)
@@ -1521,6 +1570,8 @@ struct ContentView: View {
             }
             .accessibilityLabel(settings.tr("切換控制列", "Switch Control Bar"))
 
+            Color.clear.frame(width: 32, height: 32)   // 與右側幀率鈕對稱，避免切換模式時主按鈕左右跳動
+
             HStack(spacing: 4) {
                 ForEach(CameraCaptureMode.allCases) { mode in
                     let selected = (cam.captureMode == mode)
@@ -1548,6 +1599,8 @@ struct ContentView: View {
                 Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
             )
 
+            quickFPSButton
+
             Button {
                 fireTickHaptic()
                 cam.toggleFrontBackCamera()
@@ -1566,6 +1619,43 @@ struct ContentView: View {
             }
             .disabled(!cam.hasFrontCamera)
             .opacity(cam.hasFrontCamera ? 1.0 : 0.35)
+        }
+    }
+
+    /// 影片模式專用：快速切換幀率（點一下依序循環），不受目前顯示哪一排控制列影響
+    @ViewBuilder
+    private var quickFPSButton: some View {
+        if cam.captureMode == .video {
+            Button {
+                guard !cam.isRecordingVideo else { return }
+                fireTickHaptic()
+                let all = VideoFPSOption.allCases
+                if let idx = all.firstIndex(of: settings.videoFPS) {
+                    let next = all[(idx + 1) % all.count]
+                    settings.videoFPS = next
+                    cam.activeVideoFPS = next
+                    cam.reconfigureSessionForActiveMode()
+                    cam.showToast("\(next.rawValue) fps")
+                }
+            } label: {
+                VStack(spacing: 0) {
+                    Text("\(settings.videoFPS.rawValue)")
+                        .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                    Text("fps")
+                        .font(.system(size: 7, weight: .bold))
+                        .opacity(0.7)
+                }
+                .fixedSize()
+                .rotationEffect(.degrees(cam.uiRotationDegrees))
+                .frame(width: 32, height: 32)
+                .background(.ultraThinMaterial)
+                .foregroundColor(settings.videoFPS != .fps30 ? accent : .primary)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
+            }
+            .accessibilityLabel(settings.tr("切換幀率", "Switch Frame Rate"))
+        } else {
+            Color.clear.frame(width: 32, height: 32)
         }
     }
 
@@ -1790,7 +1880,20 @@ struct ContentView: View {
     /// 固定取景框（座標為取景層本身的座標、已含垂直位移）。
     /// 拍照：3:4 直向框，上緣位置不變、固定縮短 `vfBoxShrink` 讓下緣離開操作列；錄影：整個畫面。
     private func fixedViewfinderBox(container: CGSize, vfOffsetY: CGFloat) -> CGRect {
-        guard cam.captureMode == .photo else { return CGRect(origin: .zero, size: container) }
+        guard cam.captureMode == .photo else {
+            // 影片：9:16 取景框置中，高度縮短一點並略往上移，避免壓到控制列（單位 pt，想調整只要改這兩個數字）
+            let vfVideoShrink: CGFloat = 60
+            let vfVideoOffsetY: CGFloat = -24
+            let base = calculateActiveCropRect(in: container, portraitRatio: 9.0 / 16.0)
+            let h = max(200, base.height - vfVideoShrink)
+            let w = h * 9.0 / 16.0
+            return CGRect(
+                x: (container.width - w) / 2.0,
+                y: (container.height - h) / 2.0 + vfVideoOffsetY,
+                width: w,
+                height: h
+            )
+        }
         // ↓ 想調整取景框與操作列的距離只要改這個數字（單位 pt，愈大框愈小；0 = 不縮小）
         let vfBoxShrink: CGFloat = 0
         let base = calculateActiveCropRect(in: container, portraitRatio: 3.0 / 4.0).offsetBy(dx: 0, dy: vfOffsetY)
