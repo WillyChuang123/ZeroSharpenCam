@@ -426,6 +426,8 @@ struct ContentView: View {
                             tiltDegrees: cam.horizonTiltDegrees,
                             isLevel: cam.isHorizonLevel
                         )
+                        // 橫拿時水平線基準跟著 UI 轉 90°，才會對齊使用者眼中的地平線
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
                     }
                 }
                 .frame(width: cropFrame.width, height: cropFrame.height)
@@ -467,8 +469,9 @@ struct ContentView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
                         .background(.ultraThinMaterial)
-                        .foregroundColor(accent)
+                        .foregroundColor(Color.yellow)
                         .clipShape(Capsule())
+                        .environment(\.colorScheme, .dark)
                         .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .position(
                             x: cropFrame.midX + CGFloat(sin(th)) * reach,
@@ -511,7 +514,7 @@ struct ContentView: View {
                 .lineLimit(1)
             Text(hud.value)
                 .font(.system(size: 14, weight: .bold, design: .monospaced))
-                .foregroundColor(accent)
+                .foregroundColor(Color.yellow)
                 .lineLimit(1)
         }
         .fixedSize()
@@ -520,6 +523,7 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
         .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
+        .environment(\.colorScheme, .dark)
         .allowsHitTesting(false)
     }
 
@@ -530,21 +534,7 @@ struct ContentView: View {
                 cam.formattedFocalMM
             )
         }
-        if isScrubbingEVButton || isDraggingViewfinderEV {
-            return (
-                settings.tr("曝光補償", "Exposure EV"),
-                String(format: "%+.1f EV", cam.evBias)
-            )
-        }
-        if isScrubbingLUTIntensity {
-            if let lut = cam.selectedLUT {
-                return (
-                    cam.localizedLUTName(lut, lang: settings.language),
-                    "\(Int((cam.lutIntensity * 100).rounded()))%"
-                )
-            }
-            return (settings.tr("濾鏡", "Filter"), settings.tr("原圖", "OFF"))
-        }
+        // EV 與 LUT 的即時數值已顯示在拍攝資訊欄，這裡不再重複顯示
         if let param = scrubbingManualParam {
             return (
                 param.title(lang: settings.language),
@@ -575,8 +565,9 @@ struct ContentView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(.ultraThinMaterial)
-                    .foregroundColor(accent)
+                    .foregroundColor(Color.yellow)
                     .clipShape(Capsule())
+                    .environment(\.colorScheme, .dark)
                     .transition(AnyTransition.opacity)
             }
 
@@ -656,7 +647,7 @@ struct ContentView: View {
             } label: {
                 Text(String(format: "EV %+.1f", cam.evBias))
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(abs(cam.evBias) > 0.05 ? accent : .primary.opacity(0.85))
+                    .foregroundColor(abs(cam.evBias) > 0.05 ? Color.yellow : .primary.opacity(0.85))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -668,12 +659,12 @@ struct ContentView: View {
             if cam.isPureDNGNoFilterLocked {
                 Text("RAW")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(accent.opacity(0.85))
+                    .foregroundColor(Color.yellow.opacity(0.85))
                     .lineLimit(1)
             } else if let lut = cam.selectedLUT {
                 Text("\(cam.localizedLUTName(lut, lang: settings.language)) \(Int((cam.lutIntensity * 100).rounded()))%")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(accent)
+                    .foregroundColor(Color.yellow)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             } else {
@@ -687,7 +678,7 @@ struct ContentView: View {
                 Image(systemName: "lock")
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(accent)
+                    .foregroundColor(Color.yellow)
             }
         }
         .lineLimit(1)
@@ -698,6 +689,8 @@ struct ContentView: View {
         .overlay(
             Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
         )
+    
+        .environment(\.colorScheme, .dark)
     }
 
     private var topMinimalTelemetryRow: some View {
@@ -722,7 +715,7 @@ struct ContentView: View {
                         .rotationEffect(.degrees(cam.uiRotationDegrees))
                         .frame(width: 34, height: 34)
                         .background(.ultraThinMaterial)
-                        .foregroundColor(isControlsHidden ? accent : .primary)
+                        .foregroundColor(isControlsHidden ? Color.yellow : .primary)
                         .clipShape(Circle())
                         .overlay(
                             Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
@@ -765,7 +758,7 @@ struct ContentView: View {
                         Image(systemName: "location")
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 9, weight: .medium))
-                            .foregroundColor(accent)
+                            .foregroundColor(Color.yellow)
                         Text(settings.liveLocationText)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundColor(.primary.opacity(0.85))
@@ -777,6 +770,8 @@ struct ContentView: View {
                 }
             }
         }
+    
+        .environment(\.colorScheme, .dark)
     }
 
     /// 手機橫拿時（UI 旋轉約 ±90°）
@@ -1023,7 +1018,6 @@ struct ContentView: View {
         .onTapGesture {
             fireTickHaptic()
             cam.setExposureBias(0.0)
-            cam.showToast("EV 0.0")
         }
         .gesture(
             LongPressGesture(minimumDuration: 0.18)
@@ -1546,31 +1540,41 @@ struct ContentView: View {
     private var modeAndFlipCameraRow: some View {
         HStack(spacing: 10) {
             // 切換控制列：短按在「快捷功能列」與「光學參數列」之間切換（一次只顯示一排）。圖示顯示「按下後會切到哪一排」
-            Button {
-                fireTickHaptic()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    controlBarPage = (controlBarPage == 0) ? 1 : 0
-                    if isControlsHidden { isControlsHidden = false }
+            // 短按：在「快捷功能列」與「光學參數列」之間切換；長按：隱藏所有控制列（點右上角眼睛圖示可恢復）
+            Image(systemName: controlBarPage == 0 ? "camera.aperture" : "slider.horizontal.3")
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 13, weight: .semibold))
+                .rotationEffect(.degrees(cam.uiRotationDegrees))
+                .frame(width: 32, height: 32)
+                .background(.ultraThinMaterial)
+                .foregroundColor(.primary)
+                .clipShape(Circle())
+                .overlay(
+                    Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
+                )
+                .contentShape(Circle())
+                .onTapGesture {
+                    fireTickHaptic()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        controlBarPage = (controlBarPage == 0) ? 1 : 0
+                        if isControlsHidden { isControlsHidden = false }
+                    }
+                    cam.showToast(controlBarPage == 0
+                        ? settings.tr("快捷功能列", "Quick Bar")
+                        : settings.tr("光圈 / 快門 / ISO 列", "Exposure Bar"))
                 }
-                cam.showToast(controlBarPage == 0
-                    ? settings.tr("快捷功能列", "Quick Bar")
-                    : settings.tr("光圈 / 快門 / ISO 列", "Exposure Bar"))
-            } label: {
-                Image(systemName: controlBarPage == 0 ? "camera.aperture" : "slider.horizontal.3")
-                    .symbolRenderingMode(.monochrome)
-                    .font(.system(size: 13, weight: .semibold))
-                    .rotationEffect(.degrees(cam.uiRotationDegrees))
-                    .frame(width: 32, height: 32)
-                    .background(.ultraThinMaterial)
-                    .foregroundColor(.primary)
-                    .clipShape(Circle())
-                    .overlay(
-                        Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6)
-                    )
-            }
-            .accessibilityLabel(settings.tr("切換控制列", "Switch Control Bar"))
+                .onLongPressGesture(minimumDuration: 0.4) {
+                    fireImpactHaptic()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isControlsHidden = true
+                        showFilterMenu = false
+                    }
+                    cam.showToast(settings.tr("控制列已隱藏（點右上角眼睛恢復）", "Controls hidden (tap the eye to restore)"))
+                }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(settings.tr("切換控制列（長按隱藏）", "Switch Control Bar (long-press to hide)"))
 
-            Color.clear.frame(width: 32, height: 32)   // 與右側幀率鈕對稱，避免切換模式時主按鈕左右跳動
+            quickFocalButton
 
             HStack(spacing: 4) {
                 ForEach(CameraCaptureMode.allCases) { mode in
@@ -1620,6 +1624,30 @@ struct ContentView: View {
             .disabled(!cam.hasFrontCamera)
             .opacity(cam.hasFrontCamera ? 1.0 : 0.35)
         }
+    }
+
+    /// 快速切換焦段（點一下依序循環預設焦段），位置與右側的影片幀率鈕左右對稱
+    private var quickFocalButton: some View {
+        Button {
+            fireTickHaptic()
+            cam.cycleNextFocalPreset()
+        } label: {
+            VStack(spacing: 0) {
+                Text("\(Int(cam.currentEquivalentMM.rounded()))")
+                    .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                Text("mm")
+                    .font(.system(size: 7, weight: .bold))
+                    .opacity(0.7)
+            }
+            .fixedSize()
+            .rotationEffect(.degrees(cam.uiRotationDegrees))
+            .frame(width: 32, height: 32)
+            .background(.ultraThinMaterial)
+            .foregroundColor(.primary)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
+        }
+        .accessibilityLabel(settings.tr("切換焦段", "Switch Focal Length"))
     }
 
     /// 影片模式專用：快速切換幀率（點一下依序循環），不受目前顯示哪一排控制列影響
