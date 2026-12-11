@@ -40,8 +40,6 @@ struct ContentView: View {
     @State private var lutSwipeStartIdx: Int? = nil
     @State private var lutSwipeConsumed: Int = 0
     @State private var lutSwipeLockY: CGFloat = 0
-    /// 操作列（焦段/EV 膠囊）頂端的 global Y；取景框最大高度以它為下緣
-    @State private var controlBarsTopGlobal: CGFloat = 0
     @State private var isLongPressScrubbingFocal = false
     @State private var focalScrubAnchorIndex: Int = 0
     @State private var isScrubbingEVButton = false
@@ -100,12 +98,6 @@ struct ContentView: View {
                 .environment(\.uiRotation, cam.uiRotationDegrees)
         }
         .preferredColorScheme(ZSCAppearance.scheme(for: appearanceRaw))
-        .onPreferenceChange(ControlBarsTopKey.self) { top in
-            // 只在「一般狀態」更新（濾鏡選單開啟、隱藏操作列、錄影中位置會變），避免取景框跟著跳動
-            if top > 0, !showFilterMenu, !isControlsHidden, !cam.isRecordingVideo {
-                controlBarsTopGlobal = top
-            }
-        }
         .onAppear { applyViewfinderBackdrop() }
         .onValueChange(of: effScheme) { _ in applyViewfinderBackdrop() }
         .onAppear {
@@ -301,14 +293,10 @@ struct ContentView: View {
             let activeRatio: CGFloat = (cam.captureMode == .video)
                 ? (9.0 / 16.0)
                 : cam.aspectRatio.portraitWidthToHeight
-            let vfOffsetY: CGFloat = (settings.displayMode == .cropFit && cam.captureMode == .photo) ? -56.0 : 0.0
+            let vfOffsetY: CGFloat = (settings.displayMode == .cropFit && cam.captureMode == .photo) ? -44.0 : 0.0
             // 固定取景框：拍照時一律先取 3:4 直向框（置中），各種比例（4:3 / 3:2 / 16:9 / 1:1）都放在這個框內，
             // 切換比例時外框位置與大小不會跳動；錄影則使用整個畫面。需與 MetalCameraRenderer 的取景框計算一致
-            let boxFinal = fixedViewfinderBox(
-                container: geo.size,
-                containerOriginGlobalY: geo.frame(in: .global).minY,
-                vfOffsetY: vfOffsetY
-            )
+            let boxFinal = fixedViewfinderBox(container: geo.size, vfOffsetY: vfOffsetY)
             // MTKView 本身只佔取景框（裁切顯示的拍照模式）；其餘模式仍佔整個畫面
             let metalRect: CGRect = (settings.displayMode == .cropFit && cam.captureMode == .photo)
                 ? boxFinal
@@ -451,6 +439,19 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
+                // 橫拿時：數值視窗移到「使用者視角」的取景框上方中央（原本頂部位置跟著旋轉 90°），文字同樣橫向
+                if isUISideways, let hud = activeFloatingHUDContent {
+                    let th = Double(cam.uiRotationDegrees) * Double.pi / 180.0
+                    let reach = max(0, cropFrame.width / 2.0 - 26.0)
+                    hudPill(hud)
+                        .rotationEffect(.degrees(cam.uiRotationDegrees))
+                        .position(
+                            x: cropFrame.midX + CGFloat(sin(th)) * reach,
+                            y: cropFrame.midY - CGFloat(cos(th)) * reach
+                        )
+                        .transition(AnyTransition.opacity)
+                }
+
                 if cam.countdownRemaining > 0 {
                     Text("\(cam.countdownRemaining)")
                         .font(.system(size: 86, weight: .heavy, design: .rounded))
@@ -464,6 +465,26 @@ struct ContentView: View {
         }
     }
 
+    private func hudPill(_ hud: (title: String, value: String)) -> some View {
+        HStack(spacing: 7) {
+            Text(hud.title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.primary.opacity(0.7))
+                .lineLimit(1)
+            Text(hud.value)
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundColor(accent)
+                .lineLimit(1)
+        }
+        .fixedSize()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
+        .allowsHitTesting(false)
+    }
+
     private var activeFloatingHUDContent: (title: String, value: String)? {
         if isAdjustingFocalZoom || isLongPressScrubbingFocal {
             return (
@@ -475,15 +496,6 @@ struct ContentView: View {
             return (
                 settings.tr("曝光補償", "Exposure EV"),
                 String(format: "%+.1f EV", cam.evBias)
-            )
-        }
-        if isScrubbingLUTIntensity, cam.selectedLUT == nil {
-            return (settings.tr("濾鏡", "Filter"), settings.tr("原圖", "OFF"))
-        }
-        if isScrubbingLUTIntensity, let lut = cam.selectedLUT {
-            return (
-                cam.localizedLUTName(lut, lang: settings.language),
-                "\(Int((cam.lutIntensity * 100).rounded()))%"
             )
         }
         if let param = scrubbingManualParam {
@@ -505,23 +517,10 @@ struct ContentView: View {
 
             // 調整參數時的即時數值：縮成一顆小膠囊，顯示在頂部（與提示訊息同一個位置），不再蓋住畫面中央
             if let hud = activeFloatingHUDContent {
-                HStack(spacing: 7) {
-                    Text(hud.title)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.primary.opacity(0.7))
-                        .lineLimit(1)
-                    Text(hud.value)
-                        .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundColor(accent)
-                        .lineLimit(1)
+                if !isUISideways {
+                    hudPill(hud)
+                        .transition(AnyTransition.opacity)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.6))
-                .allowsHitTesting(false)
-                .transition(AnyTransition.opacity)
             } else if let toast = cam.toastMessage {
                 Text(toast)
                     .font(.system(size: 11, weight: .semibold))
@@ -553,11 +552,6 @@ struct ContentView: View {
             if !isControlsHidden && !cam.isSystemCameraControlFullscreen {
                 integratedGlassControlCapsule
                     .padding(.horizontal, 14)
-                    .background(
-                        GeometryReader { proxy in
-                            Color.clear.preference(key: ControlBarsTopKey.self, value: proxy.frame(in: .global).minY)
-                        }
-                    )
                     .transition(AnyTransition.opacity.combined(with: .move(edge: .bottom)))
             }
 
@@ -732,6 +726,15 @@ struct ContentView: View {
 
     /// 手機橫拿時（UI 旋轉約 ±90°）
     private var isUISideways: Bool { abs(cam.uiRotationDegrees) > 45 }
+
+    /// 把螢幕座標的手勢位移轉成「使用者眼中的方向」：橫拿時 UI 順時針轉了 θ，位移要反向轉回 -θ，
+    /// 這樣使用者往自己的「上」滑，就是調高數值，與直拿時的操作一致
+    private func userDelta(_ t: CGSize) -> CGSize {
+        let th = -Double(cam.uiRotationDegrees) * Double.pi / 180.0
+        let c = CGFloat(cos(th))
+        let s = CGFloat(sin(th))
+        return CGSize(width: t.width * c - t.height * s, height: t.width * s + t.height * c)
+    }
 
     private var topPrimarySpecText: String {
         if cam.captureMode == .video {
@@ -922,7 +925,7 @@ struct ContentView: View {
                                 })?.offset ?? 0
                                 isLongPressScrubbingFocal = true
                             }
-                            let stepDelta = Int((drag.translation.width / 34.0).rounded())
+                            let stepDelta = Int((userDelta(drag.translation).width / 34.0).rounded())
                             let nextIdx = max(0, min(presets.count - 1, focalScrubAnchorIndex + stepDelta))
                             let targetMM = presets[nextIdx]
                             if Int(cam.currentEquivalentMM.rounded()) != targetMM {
@@ -984,9 +987,10 @@ struct ContentView: View {
                             evButtonDragAnchor = cam.evBias
                         }
                         // 支援上下或左右滑動直覺調整 EV 曝光補償
-                        let dominantDelta = abs(drag.translation.width) > abs(drag.translation.height)
-                            ? Float(drag.translation.width / 95.0)
-                            : Float(-drag.translation.height / 110.0)
+                        let u = userDelta(drag.translation)
+                        let dominantDelta = abs(u.width) > abs(u.height)
+                            ? Float(u.width / 95.0)
+                            : Float(-u.height / 110.0)
                         cam.setExposureBias((evButtonDragAnchor ?? 0.0) + dominantDelta)
                     default:
                         break
@@ -1419,7 +1423,7 @@ struct ContentView: View {
                         if scrubbingManualParam != param {
                             beginManualScrub(for: param)
                         }
-                        applyManualScrubDelta(param: param, translationY: drag.translation.height)
+                        applyManualScrubDelta(param: param, translationY: userDelta(drag.translation).height)
                     default:
                         break
                     }
@@ -1620,6 +1624,42 @@ struct ContentView: View {
         }
     }
 
+    private var lutFloatingCapsule: some View {
+        let hasLUT = cam.selectedLUT != nil
+        let name = hasLUT
+            ? cam.localizedLUTName(cam.selectedLUT, lang: settings.language)
+            : settings.tr("原圖", "OFF")
+        let pct = Int((cam.lutIntensity * 100).rounded())
+        return VStack(spacing: 4) {
+            HStack(spacing: 7) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(0.55)
+                Text(hasLUT ? "\(name) \(pct)%" : name)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .lineLimit(1)
+                    .foregroundColor(hasLUT ? accent : .primary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(0.55)
+            }
+            if hasLUT {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.18))
+                    Capsule()
+                        .fill(accent)
+                        .frame(width: 84 * CGFloat(max(0, min(1, cam.lutIntensity))))
+                }
+                .frame(width: 84, height: 3)
+            }
+        }
+        .foregroundColor(.primary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(accent.opacity(0.75), lineWidth: 1))
+    }
+
     private var bottomRightLUTButton: some View {
         let isDngLocked = cam.isPureDNGNoFilterLocked
         let hasLUT = !isDngLocked && (cam.selectedLUT != nil)
@@ -1635,19 +1675,13 @@ struct ContentView: View {
         }
         .frame(width: 46, height: 46)
         .background {
-            if isScrubbingLUTIntensity {
-                Circle().fill(Color.yellow)
-            } else if isActive {
+            if isActive {
                 Circle().fill(.ultraThinMaterial).overlay(Circle().fill(Color.yellow.opacity(0.22)))
             } else {
                 Circle().fill(.ultraThinMaterial)
             }
         }
-        .foregroundColor(
-            isScrubbingLUTIntensity
-                ? .black
-                : (isDngLocked ? .primary.opacity(0.45) : (isActive ? accent : .primary))
-        )
+        .foregroundColor(isDngLocked ? .primary.opacity(0.45) : (isActive ? accent : .primary))
         .clipShape(Circle())
         .overlay(
             Circle().stroke(isActive ? Color.yellow.opacity(0.5) : Color.primary.opacity(0.18), lineWidth: 0.7)
@@ -1689,8 +1723,10 @@ struct ContentView: View {
                             lutDragAnchor = cam.lutIntensity
                             lutSwipeAxisHorizontal = nil
                         }
-                        let dx = drag.translation.width
-                        let dy = drag.translation.height
+                        // 橫拿時手勢方向跟著 UI 轉：左右＝切換濾鏡、上下＝強度，皆以使用者眼中的方向為準
+                        let u = userDelta(drag.translation)
+                        let dx = u.width
+                        let dy = u.height
 
                         // 先鎖定方向（約 12pt 後決定）：左右＝快速切換濾鏡、上下＝調整強度
                         if lutSwipeAxisHorizontal == nil, max(abs(dx), abs(dy)) > 12 {
@@ -1735,6 +1771,17 @@ struct ContentView: View {
                     cam.persistCurrentCameraStateIfEnabled()
                 }
         )
+        // 長按時懸浮在原按鈕位置的小膠囊：顯示目前濾鏡與強度；外層已隨手機方向旋轉，所以文字會跟著橫向。
+        // 膠囊朝「有空間的一側」展開：直拿與橫拿(+90°)往使用者的左邊，橫拿(-90°)往右邊，實際上都是往畫面內側
+        .overlay(alignment: cam.uiRotationDegrees < -45 ? .leading : .trailing) {
+            if isScrubbingLUTIntensity {
+                lutFloatingCapsule
+                    .fixedSize()
+                    .allowsHitTesting(false)
+                    .transition(AnyTransition.opacity)
+            }
+        }
+        .zIndex(isScrubbingLUTIntensity ? 10 : 0)
     }
 
     private var shutterRingColor: Color {
@@ -1748,7 +1795,7 @@ struct ContentView: View {
     private func fixedViewfinderBox(container: CGSize, vfOffsetY: CGFloat) -> CGRect {
         guard cam.captureMode == .photo else { return CGRect(origin: .zero, size: container) }
         // ↓ 想調整取景框與操作列的距離只要改這個數字（單位 pt，愈大框愈小；0 = 不縮小）
-        let vfBoxShrink: CGFloat = 0
+        let vfBoxShrink: CGFloat = 20
         let base = calculateActiveCropRect(in: container, portraitRatio: 3.0 / 4.0).offsetBy(dx: 0, dy: vfOffsetY)
         let newH = max(200, base.height - vfBoxShrink)
         let newW = newH * 3.0 / 4.0
@@ -1820,14 +1867,6 @@ struct ContentView: View {
 }
 
 // MARK: - 子元件
-private struct ControlBarsTopKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 { value = next }
-    }
-}
-
 private struct UIRotationKey: EnvironmentKey {
     static let defaultValue: Double = 0
 }
