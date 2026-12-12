@@ -146,10 +146,10 @@ struct LUTListManagerView: View {
                         .frame(width: 22)
                         .foregroundColor(Color.zscAccent(effScheme))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(settings.tr("配對校準（精準匹配其他 App 的濾鏡）", "Match a Filter (accurate)"))
+                        Text(settings.tr("配對校準（精準匹配目標相機的濾鏡）", "Match a Target Camera's Filter"))
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.primary)
-                        Text(settings.tr("用「原圖」與「套用濾鏡後」兩張照片回歸計算", "Uses an original + filtered pair of the same scene"))
+                        Text(settings.tr("用本相機的「原圖」與目標相機「套用濾鏡後」的同一場景計算", "Compares an original from this camera with the target camera's filtered shot of the same scene"))
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                     }

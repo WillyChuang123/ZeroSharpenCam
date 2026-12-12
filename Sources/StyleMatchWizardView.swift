@@ -115,12 +115,12 @@ struct StyleMatchWizardView: View {
             Text(settings.tr("怎麼做才最接近？", "How to get the closest match"))
                 .font(.system(size: 14, weight: .bold))
             tip("1", settings.tr(
-                "用本 App 拍一張「原圖」（濾鏡選「原圖」，格式選 JPG 或 DNG）。",
-                "Shoot an original with this app (filter OFF, JPG or DNG)."
+                "用本相機拍一張「原圖」（濾鏡選「原圖」，格式選 JPG 或 DNG）。",
+                "Shoot an original with this camera (filter OFF, JPG or DNG)."
             ))
             tip("2", settings.tr(
-                "【最準】把這張原圖匯入目標 App，套用濾鏡（強度 100%）後匯出。若該 App 無法匯入照片：用它在同一位置、同一角度拍同一個場景（用腳架或靠穩）。",
-                "[Most accurate] Import that original into the target app, apply the filter at 100%, export. If it can't import, shoot the same scene from the same spot with it (tripod or braced)."
+                "【最準】把這張原圖匯入目標相機，套用想複製的濾鏡（強度 100%）後匯出。若目標相機無法匯入照片：直接用目標相機在同一位置、同一角度拍同一個場景（用腳架或靠穩）。",
+                "[Most accurate] Import that original into the target camera, apply the filter you want to copy (100%) and export. If it can't import photos, shoot the same scene with the target camera from the same spot (tripod or braced)."
             ))
             tip("3", settings.tr(
                 "兩張都不要裁切、旋轉或加其他效果，曝光與白平衡盡量固定。",
@@ -173,7 +173,7 @@ struct StyleMatchWizardView: View {
             HStack(spacing: 10) {
                 PhotoPickTile(
                     title: settings.tr("① 原圖", "① Original"),
-                    hint: settings.tr("本 App 拍的", "From this app"),
+                    hint: settings.tr("本相機拍的", "From this camera"),
                     preview: slot.sourcePreview,
                     scheme: effScheme
                 ) { cg, ui in
@@ -184,7 +184,7 @@ struct StyleMatchWizardView: View {
                 }
                 PhotoPickTile(
                     title: settings.tr("② 套用濾鏡後", "② Filtered"),
-                    hint: settings.tr("目標 App 的結果", "From the target app"),
+                    hint: settings.tr("目標相機的結果", "From the target camera"),
                     preview: slot.targetPreview,
                     scheme: effScheme
                 ) { cg, ui in

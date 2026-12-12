@@ -102,6 +102,13 @@ enum FrameExporter {
         return (image, info)
     }
 
+    /// 只從照片資料讀取 EXIF（供暗房編輯器使用：編輯後的 JPEG 沒有 EXIF，改讀原始照片的資料）
+    static func info(fromData data: Data?) -> FrameExportInfo {
+        var info = FrameExportInfo()
+        if let data { readEXIF(from: data, into: &info) }
+        return info
+    }
+
     private static func readEXIF(from data: Data, into info: inout FrameExportInfo) {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { return }
@@ -386,10 +393,37 @@ enum FrameExporter {
 
 // MARK: - 邊框匯出畫面
 
+/// 從暗房編輯器傳入的成品（尚未存檔的編輯結果）與拍攝資訊
+struct FramePayload: Identifiable {
+    let id = UUID()
+    let image: UIImage
+    let info: FrameExportInfo
+}
+
 struct FrameExportView: View {
-    let item: CapturedPhotoSummary
+    let item: CapturedPhotoSummary?
+    let presetImage: UIImage?
+    let presetInfo: FrameExportInfo?
     @ObservedObject var cam: CameraEngine
     @ObservedObject var settings: AppSettingsStore
+
+    /// 從相片檢視頁開啟：讀取這張照片的完整資料與 EXIF
+    init(item: CapturedPhotoSummary, cam: CameraEngine, settings: AppSettingsStore) {
+        self.item = item
+        self.presetImage = nil
+        self.presetInfo = nil
+        self.cam = cam
+        self.settings = settings
+    }
+
+    /// 從暗房編輯器開啟：直接使用目前的編輯結果
+    init(image: UIImage, info: FrameExportInfo, cam: CameraEngine, settings: AppSettingsStore) {
+        self.item = nil
+        self.presetImage = image
+        self.presetInfo = info
+        self.cam = cam
+        self.settings = settings
+    }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -448,8 +482,8 @@ struct FrameExportView: View {
                         Text(settings.tr("顯示項目", "Show"))
                     } footer: {
                         Text(settings.tr(
-                            "資料來自照片的 EXIF 與本 App 的記錄；沒有資料的項目不會顯示。成品會另存為新照片，原圖不變。",
-                            "Taken from the photo's EXIF and this app's records; missing items are skipped. The result is saved as a new photo; the original stays untouched."
+                            "資料來自照片的 EXIF 與本相機的記錄；沒有資料的項目不會顯示。成品會另存為新照片，原圖不變。",
+                            "Taken from the photo's EXIF and this camera's records; missing items are skipped. The result is saved as a new photo; the original stays untouched."
                         ))
                     }
                 }
@@ -526,9 +560,14 @@ struct FrameExportView: View {
     }
 
     private func load() async {
-        let result = await FrameExporter.prepare(item: item, cam: cam)
-        sourceImage = result.image
-        info = result.info
+        if let presetImage {
+            sourceImage = presetImage
+            info = presetInfo ?? FrameExportInfo()
+        } else if let item {
+            let result = await FrameExporter.prepare(item: item, cam: cam)
+            sourceImage = result.image
+            info = result.info
+        }
         isLoading = false
         refreshPreview()
     }

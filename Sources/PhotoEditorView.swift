@@ -1107,6 +1107,8 @@ struct PhotoEditorView: View {
 
     @State private var isComparingOriginal = false
     @State private var isSaving = false
+    @State private var isPreparingFrame = false
+    @State private var frameExportPayload: FramePayload? = nil
     @State private var saveBanner: String? = nil
 
     @State private var libraryPickerItem: PhotosPickerItem? = nil
@@ -1262,6 +1264,20 @@ struct PhotoEditorView: View {
                         .foregroundColor(.orange)
                     }
 
+                    // 邊框匯出：把目前的編輯結果加上邊框與拍攝資訊後另存（不需要先「另存新檔」）
+                    Button {
+                        prepareFrameExport()
+                    } label: {
+                        if isPreparingFrame {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "photo.artframe")
+                                .symbolRenderingMode(.monochrome)
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .disabled(fullSourceCI == nil || isSaving || isPreparingFrame)
+
                     Button {
                         exportAndSaveEditedPhoto()
                     } label: {
@@ -1275,6 +1291,9 @@ struct PhotoEditorView: View {
                     }
                     .disabled(fullSourceCI == nil || isSaving)
                 }
+            }
+            .sheet(item: $frameExportPayload) { payload in
+                FrameExportView(image: payload.image, info: payload.info, cam: cam, settings: settings)
             }
             .alert(
                 cam.customStyleCount >= LUTManager.maxCustomStyleCount
@@ -2132,6 +2151,36 @@ struct PhotoEditorView: View {
             return nil
         }
         return UIImage(cgImage: cg)
+    }
+
+    private func prepareFrameExport() {
+        guard let full = fullSourceCI, !isPreparingFrame else { return }
+        isPreparingFrame = true
+        let currentParams = params
+        let ciBox = SendableCIImageBox(ciImage: full)
+        let maskBox = subjectMaskCI.map { SendableCIImageBox(ciImage: $0) }
+        let filterName = currentParams.selectedLUT?.name
+        let originalData = initialRawData
+
+        Task { @MainActor in
+            let jpegData = await Task.detached(priority: .userInitiated) {
+                PhotoEditPipeline.encodeJPEG(ciImage: ciBox.ciImage, params: currentParams, quality: 0.95, subjectMask: maskBox?.ciImage)
+            }.value
+
+            guard let jpegData, let edited = UIImage(data: jpegData) else {
+                isPreparingFrame = false
+                return
+            }
+
+            // 編輯後的 JPEG 沒有 EXIF，所以拍攝資訊改讀原始照片
+            var info = FrameExporter.info(fromData: originalData)
+            if info.cameraModel == nil { info.cameraModel = "ZeroSharpenCam" }
+            if let filterName, !filterName.isEmpty { info.filterName = filterName }
+            if info.date == nil { info.date = Date() }
+
+            frameExportPayload = FramePayload(image: edited, info: info)
+            isPreparingFrame = false
+        }
     }
 
     private func exportAndSaveEditedPhoto() {

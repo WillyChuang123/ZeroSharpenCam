@@ -113,8 +113,10 @@ struct LUTItem: Identifiable, Hashable, Sendable {
 enum LUTManager {
     static let maxCustomStyleCount = 5
 
-    /// 保留的基礎濾鏡（7 款）：ETERNA 電影感、Classic Chrome、Classic Neg、Velvia、Astia、ACROS 黑白、理光 Positive Film
-    static let baseLUTKeepCodes: Set<String> = ["ETN", "FCC", "FCN", "VEL", "AST", "ACR", "RGP"]
+    /// 內建濾鏡（10 款）：
+    /// 富士 ETERNA 電影感 / Classic Chrome / Classic Neg / Velvia / ACROS 黑白、
+    /// 理光 GR 正片 / 負片 / 高反差黑白、拍立得 (PLD)、日系清透 (AIR)
+    static let baseLUTKeepCodes: Set<String> = ["ETN", "FCC", "FCN", "VEL", "ACR", "RGP", "RGN", "RGB", "PLD", "AIR"]
     private static let maxAllowedCubeFileBytes = 12 * 1024 * 1024
     private static let maxAllowedCubeDimension = 65
     private static let customMetaDefaultsKey = "zsc_custom_styles_meta_v2"
@@ -231,7 +233,7 @@ enum LUTManager {
         // 4. 系統 CoreImage 經典濾鏡 (3 字母代號：CHR / FDE / INS / PRC / TRF / NOR / TNL)
         items.append(contentsOf: buildSystemPhotoFilterLUTs(lang: lang))
 
-        // 基礎濾鏡只保留精選的 7 款（加上最多 5 組自訂風格＝12 組），其餘不顯示。
+        // 基礎濾鏡只保留精選的 10 款（加上最多 5 組自訂風格），其餘不顯示。
         // 想增減請修改 `baseLUTKeepCodes`（以 3 字母代號比對）；系統 CoreImage 濾鏡已不再列出。
         items = items.filter { $0.sourceKind == .builtIn && baseLUTKeepCodes.contains($0.name.uppercased()) }
 
@@ -816,6 +818,30 @@ enum LUTManager {
                     clamp(cg * 1.015 + 0.006, 0, 1),
                     clamp(cb * 0.915, 0, 1)
                 )
+            },
+            makeProceduralLUT(
+                id: "builtin_polaroid",
+                name: "PLD",
+                subtitle: lang == .zhHant ? "拍立得即顯底片" : "Polaroid Instant"
+            ) { r, g, b in
+                // 拍立得：霧面低反差、抬高的青藍暗部、偏暖奶黃的高光、整體稍微褪色，藍色略偏青
+                let cr = filmCurve(r, contrast: 0.88, lift: 0.062)
+                let cg = filmCurve(g, contrast: 0.90, lift: 0.056)
+                let cb = filmCurve(b, contrast: 0.86, lift: 0.072)
+                let lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+                let shadowW = max(0, 1.0 - lum * 2.4)
+                let highW = max(0, (lum - 0.55) * 2.2)
+                let sat: Float = 0.86
+                var nr = lum + (cr - lum) * sat
+                var ng = lum + (cg - lum) * sat
+                var nb = lum + (cb - lum) * sat
+                nr += -shadowW * 0.020 + highW * 0.030
+                ng += shadowW * 0.014 + highW * 0.012
+                nb += shadowW * 0.024 - highW * 0.040
+                let blueDom = max(0, nb - max(nr, ng))
+                ng += blueDom * 0.10
+                nr -= blueDom * 0.04
+                return (clamp(nr, 0, 1), clamp(ng, 0, 1), clamp(nb, 0, 1))
             },
             makeProceduralLUT(
                 id: "builtin_airy_cyan",
